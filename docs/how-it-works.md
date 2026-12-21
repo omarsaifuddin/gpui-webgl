@@ -1,0 +1,101 @@
+# How gpui-webgl works
+
+<!-- diagram: the pieces (Program, Effect, Surface, Snapshot, backends, GPUI) -->
+
+## From source to a program
+
+A WebGL 1 shader isn't something naga reads, so `translate_program` rewrites it into the
+Vulkan-style GLSL 4.50 naga's GLSL frontend takes. The rewrite is token-aware and leaves
+comments and the shading alone:
+
+1. `#version 450`; `precision` statements and qualifiers go.
+2. `attribute`s become `layout(location = n) in`, in declaration order.
+3. `varying`s become `out` in the vertex shader, in declaration order, and `in` in the
+   fragment shader at the location of the vertex varying with the same name (a name or type
+   that doesn't match is an error).
+4. Loose `uniform`s go into one block per stage, `Params`, at binding 0 (vertex) or 1
+   (fragment). Members keep their names, so the body reads them unchanged.
+5. Each `sampler2D` becomes a texture at binding 2 + 2*i* and a sampler at 3 + 2*i*, the
+   fragment shader's numbered after the vertex shader's, and `texture2D(s, …)` reads
+   `texture(sampler2D(s, s_sampler), …)`. In a vertex shader, which has no derivatives to
+   pick a mip with, it's `textureLod(…, 0.0)`.
+6. `gl_FragColor` becomes an output at location 0.
+
+The translator keeps a map from each line it wrote to the line of your shader it came from,
+so a naga error names your line.
+
+naga parses and validates the result, and [`Program`](../src/program.rs) reflects what it
+needs from the module rather than from the source: each uniform's type, byte offset and array
+stride as naga lays the block out (std140), the samplers by binding, and the vertex inputs
+by location. WGSL skips the translation: it's written to the same bindings.
+
+## An effect
+
+[`Effect::build`](../src/effect.rs) resolves everything that can be resolved once:
+
+- each pass's inputs to an earlier pass, a persistent pass (feedback) or an image name;
+- its vertex streams against the vertex shader's inputs, and its vertex and instance counts;
+- every uniform name to a **slot**, shared by every stage of every pass that declares it,
+  with each stage's list of (slot, layout).
+
+A frame's values are kept by slot, so packing a frame is a walk over each stage's layout with
+no string comparisons; [`Effect::slot`] hands a slot to code that sets a uniform every frame.
+
+## Painting a frame
+
+<!-- diagram: one frame, from paint to the screen -->
+
+1. `Surface::paint_frame` asks GPUI for the bounds' size in device pixels as GPUI will snap
+   them (`Window::snapped_size`), so a texture maps one texel to one pixel at fractional
+   scales too.
+2. It **snapshots** the frame: each pass's uniform blocks packed, its target size worked out,
+   replaced vertex data and images taken along. A snapshot is immutable, so GPUI can draw it
+   again when it replays the scene.
+3. It looks at `Window::gpu_context()` and wraps the snapshot in the matching GPUI surface
+   source: a `MetalSurface` pass, a `D3D11Surface` pass, or a `WgpuSurfacePass`.
+4. `Window::paint_gpu_surface` records the surface in the scene at the current draw order,
+   with the bounds, content mask, element opacity and corner radii, like an image.
+5. When GPUI draws the frame, the renderer runs each surface's pass on its own device before
+   its window pass (Metal: on GPUI's command buffer; Direct3D 11: on the immediate context
+   in a clean device context state of its own; wgpu: recorded into GPUI's frame encoder).
+   The pass draws the effect's passes into the surface's targets and returns the last one.
+6. The renderer composites that texture where it was painted, in order with everything else.
+
+GPUI keeps control of submission and presentation throughout: nothing is read back,
+uploaded again, or synchronised by hand.
+
+## Caches
+
+- **Per program**: the device-independent backend code: HLSL bytecode on Windows, Metal
+  source on macOS. Made on first use or by `Effect::prewarm`.
+- **Per effect and device**: pipelines (shaders linked with their vertex layout, blend state
+  and target format), samplers, and the vertex and index buffers of fixed geometry. Shared by
+  every surface of the effect; rebuilt if the device changes.
+- **Per surface and device**: render targets, uniform buffers (wgpu), uploaded images (by
+  stamp), and the buffers replaced vertex data is written into: dynamic buffers written with
+  discard on Direct3D 11, per-surface buffers on wgpu, and on Metal a pool whose buffers are
+  reused once the command buffer that read them has completed.
+
+## Feedback
+
+<!-- diagram: a persistent pass's two targets alternating -->
+
+A persistent pass has two targets. Frame *n* writes target *n* mod 2 and reads the other,
+which holds frame *n* − 1, through `Input::previous`. Unless the pass clears, the previous
+frame is copied into the target first, so it draws over what it drew last time. Targets
+start clear, so the first frame reads zeros.
+
+## Bindings on each backend
+
+| | Uniforms | Texture *i* | Sampler *i* | Vertex stream *s* |
+|---|---|---|---|---|
+| Direct3D 11 | b0 (vertex), b1 (fragment) | t(2 + 2*i*), both stages | s(*i*), both stages | slot *s*, semantic `LOC` *n* |
+| Metal | buffer 0 in each stage (inline bytes, up to 4 KiB) | texture *i*, both stages | sampler *i*, both stages | buffer *s* + 1 |
+| wgpu | bindings 0 and 1 | binding 2 + 2*i* | binding 3 + 2*i* | buffer *s* |
+
+## Limits
+
+- Paint a surface at most once a frame: two paints of one surface draw into the same targets.
+- A replayed frame runs its passes again, which advances a persistent pass's feedback.
+- Vertex textures are read at level 0; there's no mipmapping of targets.
+- Uniform blocks are std140, as naga lays them out; naga doesn't support `matCx2` there.

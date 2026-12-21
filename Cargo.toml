@@ -1,0 +1,42 @@
+[package]
+name = "gpui-webgl"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "WebGL GLSL and WGSL shaders, single pass or multipass, drawn inside GPUI elements on Metal, Direct3D 11 and wgpu, with no copies through the CPU."
+repository = "https://github.com/omarsaifuddin/gpui-webgl"
+readme = "README.md"
+keywords = ["gpui", "shaders", "glsl", "wgsl", "webgl"]
+categories = ["graphics", "gui", "rendering"]
+
+[dependencies]
+anyhow = "1"
+naga = { version = "31", features = ["glsl-in", "wgsl-in"] }
+# GPUI with GPU surfaces (Window::paint_gpu_surface): the paint-surface branch.
+gpui = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2" }
+image = { version = "0.25", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+naga = { version = "31", features = ["msl-out"] }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+block2 = "0.6"
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "block2", "MTLDevice", "MTLTexture", "MTLBuffer", "MTLResource", "MTLLibrary", "MTLRenderPipeline", "MTLVertexDescriptor", "MTLCommandBuffer", "MTLRenderCommandEncoder", "MTLBlitCommandEncoder", "MTLRenderPass", "MTLSampler", "MTLPixelFormat", "MTLCommandEncoder", "MTLCommandQueue", "MTLTypes", "MTLAllocation", "MTLStageInputOutputDescriptor"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+naga = { version = "31", features = ["hlsl-out"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+gpui_renderer_wgpu = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2" }
+wgpu = { version = "31", default-features = false, features = ["naga-ir"] }
+
+[dev-dependencies]
+gpui = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2", features = ["test-support"] }
+gpui_platform = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2" }
+
+[[example]]
+name = "plasma"
+
+[[example]]
+name = "trails"
