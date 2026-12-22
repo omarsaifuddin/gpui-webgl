@@ -25,7 +25,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = ["std", 
 
 [target.'cfg(target_os = "windows")'.dependencies]
 naga = { version = "31", features = ["hlsl-out"] }
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 gpui_renderer_wgpu = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2" }
@@ -34,6 +34,10 @@ wgpu = { version = "31", default-features = false, features = ["naga-ir"] }
 [dev-dependencies]
 gpui = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2", features = ["test-support"] }
 gpui_platform = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2" }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+# The renderer's headless path, to test the surface through GPUI's own frame.
+gpui_renderer_d3d11 = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2", features = ["test-support"] }
 
 [[example]]
 name = "plasma"
