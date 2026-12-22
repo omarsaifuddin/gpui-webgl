@@ -43,6 +43,40 @@ pub(crate) fn prewarm(effect: &Effect) {
     metal::prewarm_effect(effect);
 }
 
+/// Uploaded images on one device, shared by an effect's surfaces: each known by its texels'
+/// address and whether it's flipped, uploaded again when its stamp changes, dropped once its
+/// texels are.
+pub(crate) struct Uploads<V> {
+    pub(crate) map: std::collections::HashMap<(usize, bool), (crate::effect::Pin, u64, V)>,
+}
+
+impl<V> Default for Uploads<V> {
+    fn default() -> Self {
+        Self { map: Default::default() }
+    }
+}
+
+impl<V: Clone> Uploads<V> {
+    /// `image`'s upload, made by `upload` if there's none of its stamp.
+    pub fn get(&mut self, image: &crate::Image, upload: impl FnOnce(&crate::Image) -> Result<V>) -> Result<V> {
+        let Some((at, pin)) = image.pin() else { bail!("a surface's output isn't uploaded") };
+        let key = (at, image.flip_y);
+        if let Some((_, stamp, v)) = self.map.get(&key)
+            && *stamp == image.stamp
+        {
+            return Ok(v.clone());
+        }
+        let v = upload(image)?;
+        self.map.insert(key, (pin, image.stamp, v.clone()));
+        Ok(v)
+    }
+
+    /// Lets go of the uploads of images whose texels are gone.
+    pub fn prune(&mut self) {
+        self.map.retain(|_, (pin, _, _)| pin.alive());
+    }
+}
+
 /// Per pass, the target each frame writes: its own, or for a persistent pass the one of its
 /// two it didn't write last frame.
 pub(crate) fn written(persistent: bool, frame: u64) -> usize {

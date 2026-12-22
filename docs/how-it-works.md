@@ -41,6 +41,11 @@ by location. WGSL skips the translation: it's written to the same bindings.
 A frame's values are kept by slot, so packing a frame is a walk over each stage's layout with
 no string comparisons; [`Effect::slot`] hands a slot to code that sets a uniform every frame.
 
+A pass draws once over its whole target, or once per [`Draw`] the frame gives it
+(`FrameData::draws`): each with its own viewport, uniforms over the frame's, images over the
+pass's inputs, blend and blend constant. Snapshotting packs each draw's blocks and resolves
+each sampler to a pass's target or an image.
+
 ## Painting a frame
 
 <!-- diagram: one frame, from paint to the screen -->
@@ -71,10 +76,15 @@ uploaded again, or synchronised by hand.
 - **Per effect and device**: pipelines (shaders linked with their vertex layout, blend state
   and target format), samplers, and the vertex and index buffers of fixed geometry. Shared by
   every surface of the effect; rebuilt if the device changes.
-- **Per surface and device**: render targets, uniform buffers (wgpu), uploaded images (by
-  stamp), and the buffers replaced vertex data is written into: dynamic buffers written with
-  discard on Direct3D 11, per-surface buffers on wgpu, and on Metal a pool whose buffers are
-  reused once the command buffer that read them has completed.
+- **Per effect and device**, too: uploaded images, shared by every surface. An image is
+  known by the address of its texels' `Arc` (a weak reference keeps that address from being
+  reused while the upload is cached) and whether it's flipped; it's uploaded again when its
+  stamp changes, and dropped once its texels are.
+- **Per surface and device**: render targets, uniform buffers (wgpu: one per stage, a block
+  per draw at the device's offset alignment), the last output (for `Image::surface`), and the
+  buffers replaced vertex data is written into: dynamic buffers written with discard on
+  Direct3D 11, per-surface buffers on wgpu, and on Metal a pool whose buffers are reused once
+  the command buffer that read them has completed.
 
 ## Feedback
 
@@ -96,6 +106,10 @@ start clear, so the first frame reads zeros.
 ## Limits
 
 - Paint a surface at most once a frame: two paints of one surface draw into the same targets.
+- `Image::surface` reads the other surface's output as its last drawn frame left it: paint
+  that surface earlier in the frame (GPUI runs surface passes in draw order, which follows
+  paint order where they overlap) to read this frame's. A surface can't read its own; a
+  persistent pass does that.
 - A replayed frame runs its passes again, which advances a persistent pass's feedback.
 - Vertex textures are read at level 0; there's no mipmapping of targets.
 - Uniform blocks are std140, as naga lays them out; naga doesn't support `matCx2` there.

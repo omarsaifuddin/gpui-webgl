@@ -81,6 +81,19 @@ fn translate_with(
     let code = strip_comments(src);
     for (at, (line, code)) in src.lines().zip(code.lines()).enumerate() {
         let before = body.len();
+        // Precision statements go, and whatever follows them on the line stays.
+        let (mut line, mut code, mut stripped) = (line.to_string(), code.to_string(), false);
+        while code.trim_start().starts_with("precision") {
+            let Some(semi) = code.find(';') else { break };
+            let skip = code[..=semi].chars().count();
+            line = line.chars().skip(skip).collect();
+            code = code[semi + 1..].to_string();
+            stripped = true;
+        }
+        if stripped && code.trim().is_empty() {
+            continue;
+        }
+        let (line, code) = (line.as_str(), code.as_str());
         let words: Vec<&str> = code
             .trim()
             .trim_end_matches(';')

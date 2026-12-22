@@ -59,9 +59,11 @@ which Windows 10 and 11 ship.
 - **[`Effect`]**: named passes, each a program drawing into a target of its own. A pass reads
   textures from earlier passes (`Input::pass`), from a persistent pass's previous frame
   (`Input::previous`, for feedback), or from images you give each frame (`Input::image`,
-  8-bit or float). Per pass: target scale or size, `Format::Rgba8` or `Rgba16Float`, blend
-  (`Replace`, `Alpha`, `Premultiplied`, `Additive`, `Coverage`), clear colour, filter,
-  addressing, vertex streams with instancing, indices and topology. The last pass is what's
+  8-bit or float, or another surface's output). Per pass: target scale or size,
+  `Format::Rgba8` or `Rgba16Float`, blend (`Replace`, `Alpha`, `SrcAlpha` as WebGL's
+  `blendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)`, `Premultiplied`, `Additive`, `Coverage`,
+  `Constant` for a crossfade), clear colour, filter, addressing, vertex streams with
+  instancing, indices and topology. The last pass is what's
   painted. Building an effect checks that it all fits: every sampler bound, inputs that exist,
   streams that match the vertex shader, uniforms shared by name that agree on their shape.
 - **[`Surface`]**: one canvas of an effect, with its own targets; any number of surfaces share
@@ -69,6 +71,13 @@ which Windows 10 and 11 ship.
 - **[`FrameData`]** and **[`Snapshot`]**: a frame's uniforms (by name, or by a [`Slot`]
   resolved once), replaced vertex data, instance counts and images. Painting snapshots the
   frame (uniforms packed into each stage's block) so GPUI can replay it with the scene.
+- **[`Draw`]**: a pass drawn several times a frame (`FrameData::draws`), each draw with its
+  own viewport (which may reach past the target), uniforms, images and blend; none clears
+  the target only.
+- **[`Image`]**: 8-bit or float texels, uploaded once for every surface of the effect while
+  they live (an image is known by its `Arc`) and again when its stamp changes; `flip_y()`
+  uploads it bottom row first, as WebGL's `UNPACK_FLIP_Y_WEBGL`; `Image::surface` reads
+  another surface's last output on the same device.
 - **[`Shader`]**: the original single-program API (a program, optionally additive, with an
   optional second fragment pass), kept as a one- or two-pass effect.
 
@@ -85,6 +94,13 @@ let effect = Effect::new()
     .build()?;
 let dir = effect.slot("u_dir").unwrap();
 let frame = effect.frame().values(&[("u_time", &[t])]).set(dir, &[1. / 512., 0.]);
+
+// A pass drawn twice: a picture into the left half, another faded in over the right.
+let frame = frame.draws("scene", [
+    Draw::new().viewport([0., 0., 256., 512.]).image("u_src", Image::rgba(left, 1)),
+    Draw::new().viewport([256., 0., 256., 512.]).image("u_src", Image::rgba(right, 1))
+        .blend(Blend::Constant).constant(0.5),
+])?;
 ```
 
 `effect.prewarm()` compiles what doesn't need a device on a background thread (HLSL
@@ -121,7 +137,8 @@ sampler at 3 + 2*i*. Vertex inputs are `@location`s 0, 1, 2 … in stream order.
 The Direct3D 11 and wgpu backends are tested on Windows by drawing on real devices and
 reading the pixels back: multipass chains and images, separate targets per surface,
 additive instancing in half floats, indexed geometry, feedback across frames, replaced
-vertex data, float images read in vertex shaders, and WGSL. The Metal backend has the same
+vertex data, float images read in vertex shaders, WGSL, draws with their own viewports,
+uniforms and blends, flipped and shared uploads, and surfaces reading each other. The Metal backend has the same
 tests; at the time of writing they've been compiled for macOS but not yet run on a Mac.
 `cargo test` runs whichever apply to the platform.
 
@@ -138,4 +155,6 @@ GPL-3.0-or-later. See [LICENSE](LICENSE).
 [`FrameData`]: src/effect.rs
 [`Snapshot`]: src/effect.rs
 [`Slot`]: src/effect.rs
+[`Draw`]: src/effect.rs
+[`Image`]: src/effect.rs
 [`Shader`]: src/shader.rs

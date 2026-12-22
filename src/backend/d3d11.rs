@@ -18,8 +18,8 @@ use windows::Win32::Graphics::{
 };
 use windows::core::{Interface as _, PCSTR};
 
-use super::{previous, written};
-use crate::{Address, Blend, Filter, Format, Program, Read, Snapshot, Stage, StageCode, Topology};
+use super::{Uploads, previous, written};
+use crate::{Address, Blend, Filter, Format, Image, ImageData, Program, Read, Snapshot, Stage, StageCode, Topology};
 
 pub(crate) const NAME: &str = "d3d11";
 
@@ -136,7 +136,8 @@ struct Pipeline {
     ps: ID3D11PixelShader,
     layout: Option<ID3D11InputLayout>,
     blocks: [Option<ID3D11Buffer>; 2],
-    blend: Option<ID3D11BlendState>,
+    /// Blend states by mode, made as draws ask for them.
+    blends: Vec<(Blend, Option<ID3D11BlendState>)>,
     sampler: ID3D11SamplerState,
     raster: ID3D11RasterizerState,
     /// One buffer per stream (the first replaced per frame from the surface's own).
@@ -148,6 +149,7 @@ struct Pipeline {
 struct Cache {
     device: usize,
     pipelines: Vec<Pipeline>,
+    images: Uploads<ID3D11ShaderResourceView>,
 }
 
 struct Target {
@@ -164,9 +166,10 @@ struct State {
     frame: u64,
     /// Per pass: its target, or two for a persistent pass.
     targets: Vec<[Option<Target>; 2]>,
-    images: HashMap<String, (u64, ID3D11ShaderResourceView)>,
     /// Per pass: a dynamic buffer for its replaced first stream.
     dynamic: HashMap<usize, ID3D11Buffer>,
+    /// The last frame's output, for other surfaces that read it.
+    output: Option<ID3D11ShaderResourceView>,
 }
 
 // SAFETY: D3D11 objects are free-threaded; they're only used on GPUI's render thread, under
@@ -180,13 +183,14 @@ impl gpui::D3D11Surface for Frame {
         let id = device.as_raw() as usize;
         snapshot.with_cache(NAME, Cache::default, |cache| {
             if cache.device != id || cache.pipelines.is_empty() {
-                *cache = Cache { device: id, pipelines: build(device, snapshot)? };
+                *cache = Cache { device: id, pipelines: build(device, snapshot)?, images: Uploads::default() };
             }
+            cache.images.prune();
             snapshot.with_state(NAME, State::default, |state| {
                 if state.device != id {
                     *state = State { device: id, ..Default::default() };
                 }
-                draw(device, context, snapshot, &cache.pipelines, state)
+                draw(device, context, snapshot, cache, state)
             })
         })
     }
@@ -256,7 +260,7 @@ fn build(device: &ID3D11Device, snapshot: &Snapshot) -> Result<Vec<Pipeline>> {
                 ps: ps.context("no pixel shader")?,
                 layout,
                 blocks: [block(&program.vertex)?, block(&program.fragment)?],
-                blend: blend_state(device, p.pass.blend)?,
+                blends: Vec::new(),
                 sampler: sampler(device, p.pass.filter, p.pass.address)?,
                 raster: raster(device)?,
                 streams,
@@ -286,9 +290,11 @@ unsafe fn blend_state(device: &ID3D11Device, blend: Blend) -> Result<Option<ID3D
     let (src, dst, src_a, dst_a) = match blend {
         Blend::Replace => return Ok(None),
         Blend::Alpha => (D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA),
+        Blend::SrcAlpha => (D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA),
         Blend::Premultiplied => (D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA),
         Blend::Additive => (D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_ONE),
         Blend::Coverage => (D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA),
+        Blend::Constant => (D3D11_BLEND_BLEND_FACTOR, D3D11_BLEND_INV_BLEND_FACTOR, D3D11_BLEND_ONE, D3D11_BLEND_ZERO),
     };
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
@@ -383,10 +389,10 @@ unsafe fn upload_image(device: &ID3D11Device, image: &crate::Image) -> Result<ID
         MipLevels: 1,
         ArraySize: 1,
         Format: match &image.data {
-            crate::ImageData::Rgba8 { bgra: true, .. } => DXGI_FORMAT_B8G8R8A8_UNORM,
-            crate::ImageData::Rgba8 { .. } => DXGI_FORMAT_R8G8B8A8_UNORM,
-            crate::ImageData::Float { channels: 1, .. } => DXGI_FORMAT_R16_FLOAT,
-            crate::ImageData::Float { .. } => DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ImageData::Rgba8 { bgra: true, .. } => DXGI_FORMAT_B8G8R8A8_UNORM,
+            ImageData::Float { channels: 1, .. } => DXGI_FORMAT_R16_FLOAT,
+            ImageData::Float { .. } => DXGI_FORMAT_R16G16B16A16_FLOAT,
+            _ => DXGI_FORMAT_R8G8B8A8_UNORM,
         },
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_IMMUTABLE,
@@ -416,25 +422,30 @@ unsafe fn write<T: Copy>(context: &ID3D11DeviceContext, buffer: &ID3D11Buffer, d
     Ok(())
 }
 
+/// `image`'s view on `device`: its upload, or another surface's output.
+fn image_view(device: &ID3D11Device, images: &mut Uploads<ID3D11ShaderResourceView>, image: &Image) -> Result<Option<ID3D11ShaderResourceView>> {
+    match &image.data {
+        ImageData::Surface(surface) => {
+            let id = device.as_raw() as usize;
+            let map = surface.state.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            Ok(map.get(NAME).and_then(|s| s.downcast_ref::<State>()).filter(|s| s.device == id).and_then(|s| s.output.clone()))
+        }
+        // SAFETY: uploads on `device`.
+        _ => images.get(image, |image| unsafe { upload_image(device, image) }).map(Some),
+    }
+}
+
 fn draw(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     snapshot: &Snapshot,
-    pipelines: &[Pipeline],
+    cache: &mut Cache,
     state: &mut State,
 ) -> Result<gpui::SurfaceTexture> {
     let effect = snapshot.effect();
     let frame = state.frame;
     state.targets.resize_with(effect.passes.len(), Default::default);
-    for (name, image) in &snapshot.images {
-        let fresh = state.images.get(name).is_some_and(|(stamp, _)| *stamp == image.stamp);
-        if !fresh {
-            // SAFETY: uploads on `device`.
-            let srv = unsafe { upload_image(device, image)? };
-            state.images.insert(name.clone(), (image.stamp, srv));
-        }
-    }
-    for (i, (p, pipeline)) in effect.passes.iter().zip(pipelines).enumerate() {
+    for (i, (p, pipeline)) in effect.passes.iter().zip(&mut cache.pipelines).enumerate() {
         let data = &snapshot.passes[i];
         let w = written(p.pass.persistent, frame);
         // SAFETY: everything bound below was made on `device`; the context is GPUI's, in the
@@ -458,20 +469,11 @@ fn draw(
                 }
                 None => {}
             }
-            context.OMSetRenderTargets(Some(&[Some(out.rtv.clone())]), None);
-            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: data.size[0] as f32,
-                Height: data.size[1] as f32,
-                MaxDepth: 1.,
-                ..Default::default()
-            }]));
-            context.RSSetState(&pipeline.raster);
-            context.OMSetBlendState(pipeline.blend.as_ref(), None, 0xffff_ffff);
-            for (stage, block) in pipeline.blocks.iter().enumerate() {
-                if let Some(buffer) = block {
-                    write(context, buffer, &data.blocks[stage])?;
-                }
+            if data.draws.is_empty() {
+                continue;
             }
+            context.OMSetRenderTargets(Some(&[Some(out.rtv.clone())]), None);
+            context.RSSetState(&pipeline.raster);
             context.VSSetConstantBuffers(0, Some(&[pipeline.blocks[0].clone()]));
             context.PSSetConstantBuffers(1, Some(&[pipeline.blocks[1].clone()]));
             context.IASetInputLayout(pipeline.layout.as_ref());
@@ -481,9 +483,12 @@ fn draw(
             });
             for (slot, (buffer, stride)) in pipeline.streams.iter().enumerate() {
                 let mut buffer = buffer.clone();
-                if slot == 0 {
-                    if let Some(vertices) = &data.vertices {
-                        if !state.dynamic.contains_key(&i) {
+                if slot == 0
+                    && let Some(vertices) = &data.vertices
+                {
+                    let dynamic = match state.dynamic.entry(i) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
                             let desc = D3D11_BUFFER_DESC {
                                 ByteWidth: std::mem::size_of_val(vertices.as_slice()) as u32,
                                 Usage: D3D11_USAGE_DYNAMIC,
@@ -493,47 +498,65 @@ fn draw(
                             };
                             let mut made = None;
                             device.CreateBuffer(&desc, None, Some(&mut made))?;
-                            state.dynamic.insert(i, made.context("no buffer")?);
+                            e.insert(made.context("no buffer")?)
                         }
-                        let dynamic = &state.dynamic[&i];
-                        write(context, dynamic, vertices)?;
-                        buffer = dynamic.clone();
-                    }
+                    };
+                    write(context, dynamic, vertices)?;
+                    buffer = dynamic.clone();
                 }
                 context.IASetVertexBuffers(slot as u32, 1, Some(&Some(buffer)), Some(stride), Some(&0));
             }
             context.VSSetShader(&pipeline.vs, None);
             context.PSSetShader(&pipeline.ps, None);
-            let mut views = Vec::new();
-            for read in &p.reads {
-                let view = match read {
-                    Read::Pass(k) => {
-                        let wk = written(effect.passes[*k].pass.persistent, frame);
-                        state.targets[*k][wk].as_ref().map(|t| t.srv.clone())
+            for d in &data.draws {
+                let [x, y, width, height] = d.rect(data.size);
+                context.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: width, Height: height, MinDepth: 0., MaxDepth: 1. }]));
+                let blend = match pipeline.blends.iter().find(|(b, _)| *b == d.blend) {
+                    Some((_, state)) => state.clone(),
+                    None => {
+                        let made = blend_state(device, d.blend)?;
+                        pipeline.blends.push((d.blend, made.clone()));
+                        made
                     }
-                    // Nothing yet on the first frame: the shader reads zeros.
-                    Read::Previous(k) => state.targets[*k][previous(frame)].as_ref().map(|t| t.srv.clone()),
-                    Read::Image(name) => state.images.get(name).map(|(_, srv)| srv.clone()),
                 };
-                views.push(view);
-            }
-            // Either stage may read texture j (t(2 + 2j), s(j)).
-            for (j, view) in views.iter().enumerate() {
-                context.VSSetShaderResources(2 + 2 * j as u32, Some(&[view.clone()]));
-                context.PSSetShaderResources(2 + 2 * j as u32, Some(&[view.clone()]));
-                context.VSSetSamplers(j as u32, Some(&[Some(pipeline.sampler.clone())]));
-                context.PSSetSamplers(j as u32, Some(&[Some(pipeline.sampler.clone())]));
-            }
-            match &pipeline.indices {
-                Some((buffer, count)) => {
-                    context.IASetIndexBuffer(buffer, DXGI_FORMAT_R32_UINT, 0);
-                    context.DrawIndexedInstanced(*count, data.instances as u32, 0, 0, 0);
+                context.OMSetBlendState(blend.as_ref(), Some(&[d.constant; 4]), 0xffff_ffff);
+                for (stage, block) in pipeline.blocks.iter().enumerate() {
+                    if let Some(buffer) = block {
+                        write(context, buffer, &d.blocks[stage])?;
+                    }
                 }
-                None => context.DrawInstanced(p.vertices as u32, data.instances as u32, 0, 0),
-            }
-            for j in 0..views.len() {
-                context.VSSetShaderResources(2 + 2 * j as u32, Some(&[None]));
-                context.PSSetShaderResources(2 + 2 * j as u32, Some(&[None]));
+                let mut views = Vec::new();
+                for (read, image) in p.reads.iter().zip(&d.images) {
+                    let view = match (image, read) {
+                        (Some(image), _) => image_view(device, &mut cache.images, image)?,
+                        (None, Read::Pass(k)) => {
+                            let wk = written(effect.passes[*k].pass.persistent, frame);
+                            state.targets[*k][wk].as_ref().map(|t| t.srv.clone())
+                        }
+                        // Nothing yet on the first frame: the shader reads zeros.
+                        (None, Read::Previous(k)) => state.targets[*k][previous(frame)].as_ref().map(|t| t.srv.clone()),
+                        (None, Read::Image(_)) => None,
+                    };
+                    views.push(view);
+                }
+                // Either stage may read texture j (t(2 + 2j), s(j)).
+                for (j, view) in views.iter().enumerate() {
+                    context.VSSetShaderResources(2 + 2 * j as u32, Some(std::slice::from_ref(view)));
+                    context.PSSetShaderResources(2 + 2 * j as u32, Some(std::slice::from_ref(view)));
+                    context.VSSetSamplers(j as u32, Some(&[Some(pipeline.sampler.clone())]));
+                    context.PSSetSamplers(j as u32, Some(&[Some(pipeline.sampler.clone())]));
+                }
+                match &pipeline.indices {
+                    Some((buffer, count)) => {
+                        context.IASetIndexBuffer(buffer, DXGI_FORMAT_R32_UINT, 0);
+                        context.DrawIndexedInstanced(*count, data.instances as u32, 0, 0, 0);
+                    }
+                    None => context.DrawInstanced(p.vertices as u32, data.instances as u32, 0, 0),
+                }
+                for j in 0..views.len() {
+                    context.VSSetShaderResources(2 + 2 * j as u32, Some(&[None]));
+                    context.PSSetShaderResources(2 + 2 * j as u32, Some(&[None]));
+                }
             }
             context.OMSetRenderTargets(None, None);
         }
@@ -545,6 +568,7 @@ fn draw(
         .srv
         .clone();
     state.frame += 1;
+    state.output = Some(output.clone());
     gpui::SurfaceTexture::new(output)
 }
 
@@ -775,5 +799,54 @@ void main() { gl_FragColor = vec4(v_height, 0.0, 0.0, 1.0); }";
         // Interpolated from 0.25 at the left edge to 0.75 at the right.
         near(texels[0], [70, 0, 0, 255]);
         near(texels[(w - 1) as usize], [185, 0, 0, 255]);
+    }
+
+    #[test]
+    fn draws_place_their_own_uniforms_and_blends() {
+        // A 4 x 2 target: red over the left half, green over the right, then white faded in
+        // at a quarter over everything.
+        let effect = Effect::fragment(SOLID).unwrap();
+        let draws = [
+            crate::Draw::new().viewport([0., 0., 2., 2.]).values(&[("u_colour", &[1., 0., 0., 1.])]),
+            crate::Draw::new().viewport([2., 0., 2., 2.]).values(&[("u_colour", &[0., 1., 0., 1.])]),
+            crate::Draw::new().values(&[("u_colour", &[1., 1., 1., 1.])]).blend(Blend::Constant).constant(0.25),
+        ];
+        let frame = effect.frame().draws("main", draws).unwrap();
+        let (_, texels) = run(&effect, &effect.surface(), [4, 2], frame);
+        near(texels[0], [255, 64, 64, 255]);
+        near(texels[3], [64, 255, 64, 255]);
+        // No draws: only cleared.
+        let (_, none) = run(&effect, &effect.surface(), [4, 2], effect.frame().draws("main", []).unwrap());
+        near(none[0], [0; 4]);
+    }
+
+    const COPY: &str = "precision mediump float;
+uniform sampler2D u_src;
+varying vec2 v_uv;
+void main() { gl_FragColor = texture2D(u_src, v_uv); }";
+
+    #[test]
+    fn images_flip_share_one_upload_and_read_other_surfaces() {
+        let (device, context) = device();
+        let copy = Effect::new()
+            .pass("copy", Pass::new(Program::fragment(COPY).unwrap()).input("u_src", Input::image("src")).filter(Filter::Nearest))
+            .build()
+            .unwrap();
+        let picture = Arc::new(image::RgbaImage::from_fn(2, 2, |_, y| if y == 0 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) }));
+        let flipped = || copy.frame().image("src", Image::rgba(picture.clone(), 1).flip_y());
+        let (a, b) = (copy.surface(), copy.surface());
+        near(run_on(&device, &context, &copy, &a, [2, 2], flipped()).1[0], [0, 0, 255, 255]);
+        near(run_on(&device, &context, &copy, &b, [2, 2], flipped()).1[0], [0, 0, 255, 255]);
+        let uploads = || copy.caches.lock().unwrap()[NAME].downcast_ref::<Cache>().unwrap().images.map.len();
+        assert_eq!(uploads(), 1, "both surfaces drew from one upload");
+        // Another surface's output, read as an image: a's, which is the flipped picture.
+        let c = copy.surface();
+        let texels = run_on(&device, &context, &copy, &c, [2, 2], copy.frame().image("src", Image::surface(&a))).1;
+        near(texels[0], [0, 0, 255, 255]);
+        near(texels[2], [255, 0, 0, 255]);
+        assert!(c.snapshot([2, 2], copy.frame().image("src", Image::surface(&c))).is_err(), "a surface can't read itself");
+        drop(picture);
+        run_on(&device, &context, &copy, &c, [2, 2], copy.frame().image("src", Image::surface(&a)));
+        assert_eq!(uploads(), 0, "the upload goes with its texels");
     }
 }

@@ -75,6 +75,10 @@ pub enum Blend {
     Replace,
     /// Straight alpha over.
     Alpha,
+    /// Source alpha for colour and alpha alike, as WebGL's
+    /// `blendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)`: a canvas drawn this way holds colour times
+    /// alpha, and alpha squared.
+    SrcAlpha,
     /// Premultiplied alpha over.
     Premultiplied,
     /// Sum colour and alpha.
@@ -82,6 +86,9 @@ pub enum Blend {
     /// Replace colour, accumulate coverage in alpha (a single-colour mesh whose triangles
     /// overlap).
     Coverage,
+    /// A crossfade by the draw's constant k ([`Draw::constant`]): colour src·k + dst·(1 − k),
+    /// alpha the source's.
+    Constant,
 }
 
 /// Texture filtering for a pass's inputs.
@@ -337,6 +344,7 @@ impl std::fmt::Debug for Effect {
 
 impl Effect {
     /// Starts an effect: add passes, then build.
+    #[allow(clippy::new_ret_no_self)]
     pub fn new() -> EffectBuilder {
         EffectBuilder::default()
     }
@@ -451,6 +459,7 @@ impl Effect {
             vertices: HashMap::new(),
             instances: HashMap::new(),
             images: HashMap::new(),
+            draws: HashMap::new(),
         }
     }
 
@@ -471,12 +480,16 @@ impl Effect {
     }
 }
 
-/// An application-supplied image, uploaded once per stamp.
+/// An application-supplied image. Its upload is shared by every surface of the effect and
+/// kept while its texels live: an image is known by its texels' `Arc`, and uploaded again
+/// when its stamp changes.
 #[derive(Clone, Debug)]
 pub struct Image {
     pub data: ImageData,
     /// Changes when the data does; equal stamps aren't uploaded again.
     pub stamp: u64,
+    /// Uploaded bottom row first, as WebGL's `UNPACK_FLIP_Y_WEBGL` does.
+    pub flip_y: bool,
 }
 
 /// An image's texels.
@@ -487,40 +500,149 @@ pub enum ImageData {
     /// Floats, one or four channels a texel, top row first: uploaded as half floats, which
     /// every backend can filter (sampled values come back in `.r`, or `.rgba`).
     Float { width: u32, height: u32, channels: u32, values: Arc<Vec<f32>> },
+    /// Another surface's output as its last drawn frame left it, on the same device: paint
+    /// that surface first in the frame to read this frame's.
+    Surface(Surface),
 }
 
 impl Image {
     pub fn rgba(pixels: Arc<image::RgbaImage>, stamp: u64) -> Self {
-        Self { data: ImageData::Rgba8 { pixels, bgra: false }, stamp }
+        Self { data: ImageData::Rgba8 { pixels, bgra: false }, stamp, flip_y: false }
     }
 
     pub fn bgra(pixels: Arc<image::RgbaImage>, stamp: u64) -> Self {
-        Self { data: ImageData::Rgba8 { pixels, bgra: true }, stamp }
+        Self { data: ImageData::Rgba8 { pixels, bgra: true }, stamp, flip_y: false }
     }
 
     /// `values`: `width` x `height` texels of `channels` (1 or 4) floats.
     pub fn float(width: u32, height: u32, channels: u32, values: Arc<Vec<f32>>, stamp: u64) -> Result<Self> {
-        ensure!(matches!(channels, 1 | 4), "float images have 1 or 4 channels");
-        ensure!(values.len() == (width * height * channels) as usize, "float image of the wrong length");
-        Ok(Self { data: ImageData::Float { width, height, channels, values }, stamp })
+        let image = Self { data: ImageData::Float { width, height, channels, values }, stamp, flip_y: false };
+        image.check()?;
+        Ok(image)
     }
 
+    /// `surface`'s output (see [`ImageData::Surface`]).
+    pub fn surface(surface: &Surface) -> Self {
+        Self { data: ImageData::Surface(surface.clone()), stamp: 0, flip_y: false }
+    }
+
+    /// Uploaded bottom row first.
+    pub fn flip_y(mut self) -> Self {
+        self.flip_y = true;
+        self
+    }
+
+    /// Texels across and down; (0, 0) for a surface's output.
     pub fn size(&self) -> (u32, u32) {
         match &self.data {
             ImageData::Rgba8 { pixels, .. } => pixels.dimensions(),
             ImageData::Float { width, height, .. } => (*width, *height),
+            ImageData::Surface(_) => (0, 0),
         }
+    }
+
+    /// Whether the texels are what the image says they are, before they go to a GPU.
+    fn check(&self) -> Result<()> {
+        if let ImageData::Float { width, height, channels, values } = &self.data {
+            ensure!(matches!(channels, 1 | 4), "float images have 1 or 4 channels");
+            ensure!(values.len() == (width * height * channels) as usize, "float image of the wrong length");
+        }
+        ensure!(!matches!(&self.data, ImageData::Rgba8 { pixels, .. } if pixels.width() == 0 || pixels.height() == 0), "an empty image");
+        Ok(())
     }
 
     /// The bytes to upload, and their bytes per row.
     pub(crate) fn bytes(&self) -> (Cow<'_, [u8]>, u32) {
-        match &self.data {
-            ImageData::Rgba8 { pixels, .. } => (Cow::Borrowed(pixels.as_raw()), pixels.width() * 4),
+        let (bytes, pitch) = match &self.data {
+            ImageData::Rgba8 { pixels, .. } => (Cow::Borrowed(pixels.as_raw().as_slice()), pixels.width() * 4),
             ImageData::Float { width, channels, values, .. } => {
                 let bytes = values.iter().flat_map(|v| to_half(*v).to_le_bytes()).collect();
                 (Cow::Owned(bytes), width * channels * 2)
             }
+            ImageData::Surface(_) => (Cow::Borrowed(&[][..]), 0),
+        };
+        if !self.flip_y || pitch == 0 {
+            return (bytes, pitch);
         }
+        (Cow::Owned(bytes.chunks_exact(pitch as usize).rev().flatten().copied().collect()), pitch)
+    }
+
+    /// The address naming the texels, and a weak reference that keeps it from being reused
+    /// while an upload is cached under it; `None` for a surface's output.
+    pub(crate) fn pin(&self) -> Option<(usize, Pin)> {
+        match &self.data {
+            ImageData::Rgba8 { pixels, .. } => Some((Arc::as_ptr(pixels) as usize, Pin::Rgba(Arc::downgrade(pixels)))),
+            ImageData::Float { values, .. } => Some((Arc::as_ptr(values) as usize, Pin::Float(Arc::downgrade(values)))),
+            ImageData::Surface(_) => None,
+        }
+    }
+}
+
+/// See [`Image::pin`].
+pub(crate) enum Pin {
+    Rgba(std::sync::Weak<image::RgbaImage>),
+    Float(std::sync::Weak<Vec<f32>>),
+}
+
+impl Pin {
+    pub(crate) fn alive(&self) -> bool {
+        match self {
+            Pin::Rgba(w) => w.strong_count() > 0,
+            Pin::Float(w) => w.strong_count() > 0,
+        }
+    }
+}
+
+/// One draw of a pass in a frame ([`FrameData::draws`]): where in the target, and the
+/// uniforms, images and blend that differ from the frame's and the pass's.
+#[derive(Clone, Debug)]
+pub struct Draw {
+    pub(crate) viewport: Option<[f32; 4]>,
+    pub(crate) values: Vec<(String, Vec<f32>)>,
+    pub(crate) images: Vec<(String, Image)>,
+    pub(crate) blend: Option<Blend>,
+    pub(crate) constant: f32,
+}
+
+impl Default for Draw {
+    fn default() -> Self {
+        Self { viewport: None, values: Vec::new(), images: Vec::new(), blend: None, constant: 1. }
+    }
+}
+
+impl Draw {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Draws into x, y, width, height of the target, pixels from its top left (it may reach
+    /// past the target's edges); the whole target otherwise.
+    pub fn viewport(mut self, rect: [f32; 4]) -> Self {
+        self.viewport = Some(rect);
+        self
+    }
+
+    /// Uniforms by name for this draw, over the frame's.
+    pub fn values(mut self, values: &[Value]) -> Self {
+        self.values.extend(values.iter().map(|(n, v)| (n.to_string(), v.to_vec())));
+        self
+    }
+
+    /// Binds `sampler` to `image` for this draw, over the pass's input.
+    pub fn image(mut self, sampler: &str, image: Image) -> Self {
+        self.images.push((sampler.into(), image));
+        self
+    }
+
+    pub fn blend(mut self, blend: Blend) -> Self {
+        self.blend = Some(blend);
+        self
+    }
+
+    /// The constant of [`Blend::Constant`], 0..1.
+    pub fn constant(mut self, k: f32) -> Self {
+        self.constant = k;
+        self
     }
 }
 
@@ -553,6 +675,7 @@ pub struct FrameData {
     vertices: HashMap<usize, Vec<f32>>,
     instances: HashMap<usize, usize>,
     images: HashMap<String, Image>,
+    draws: HashMap<usize, Vec<Draw>>,
 }
 
 impl FrameData {
@@ -598,6 +721,21 @@ impl FrameData {
         self.images.insert(name.into(), image);
         self
     }
+
+    /// Draws pass `pass` once per [`Draw`] this frame, in order, rather than once over its
+    /// whole target; with none, its target is only cleared (or left, if it doesn't clear).
+    pub fn draws(mut self, pass: &str, draws: impl IntoIterator<Item = Draw>) -> Result<Self> {
+        let i = self.effect.pass_index(pass)?;
+        let samplers = self.effect.passes[i].pass.program.samplers();
+        let draws: Vec<Draw> = draws.into_iter().collect();
+        for d in &draws {
+            for (sampler, _) in &d.images {
+                ensure!(samplers.contains(sampler), "pass {pass} doesn't sample {sampler}");
+            }
+        }
+        self.draws.insert(i, draws);
+        Ok(self)
+    }
 }
 
 /// One canvas: see the module docs. Paint each surface at most once per frame.
@@ -606,6 +744,12 @@ pub struct Surface {
     pub(crate) effect: Arc<Effect>,
     /// Backend targets, by backend.
     pub(crate) state: Arc<Mutex<HashMap<&'static str, Box<dyn Any + Send>>>>,
+}
+
+impl std::fmt::Debug for Surface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Surface").field("effect", &self.effect).finish()
+    }
 }
 
 impl Surface {
@@ -618,36 +762,61 @@ impl Surface {
         ensure!(Arc::ptr_eq(&frame.effect, &self.effect), "frame data from another effect");
         ensure!(size.iter().all(|s| (1..=16384).contains(s)), "invalid canvas size {size:?}");
         let mut passes = Vec::with_capacity(self.effect.passes.len());
+        let whole = [Draw::new()];
         for (i, p) in self.effect.passes.iter().enumerate() {
             let program = &p.pass.program;
-            let mut blocks = [Vec::new(), Vec::new()];
-            for (stage, (code, _)) in program.stages().iter().enumerate() {
-                let mut block = vec![0u32; code.block_size as usize / 4];
-                for (slot, uniform) in &p.uniforms[stage] {
-                    let v = frame.uniforms[slot.0]
-                        .as_ref()
-                        .with_context(|| format!("missing uniform {}", uniform.name))?;
-                    uniform.pack(v, &mut block)?;
+            let samplers = program.samplers();
+            let mut draws = Vec::new();
+            for d in frame.draws.get(&i).map_or(&whole[..], Vec::as_slice) {
+                let mut blocks = [Vec::new(), Vec::new()];
+                for (stage, (code, _)) in program.stages().iter().enumerate() {
+                    let mut block = vec![0u32; code.block_size as usize / 4];
+                    for (slot, uniform) in &p.uniforms[stage] {
+                        let v = match d.values.iter().find(|(n, _)| *n == uniform.name) {
+                            Some((_, v)) => v,
+                            None => frame.uniforms[slot.0].as_ref().with_context(|| format!("missing uniform {}", uniform.name))?,
+                        };
+                        uniform.pack(v, &mut block)?;
+                    }
+                    blocks[stage] = block;
                 }
-                blocks[stage] = block;
+                let mut images = Vec::with_capacity(samplers.len());
+                for (sampler, read) in samplers.iter().zip(&p.reads) {
+                    let image = match (d.images.iter().find(|(s, _)| s == sampler), read) {
+                        (Some((_, image)), _) => Some(image.clone()),
+                        (None, Read::Image(name)) => Some(
+                            frame
+                                .images
+                                .get(name)
+                                .with_context(|| format!("pass {} reads image {name}, which the frame doesn't give", p.name))?
+                                .clone(),
+                        ),
+                        (None, _) => None,
+                    };
+                    if let Some(image) = &image {
+                        image.check().with_context(|| format!("pass {}, sampler {sampler}", p.name))?;
+                        ensure!(
+                            !matches!(&image.data, ImageData::Surface(s) if Arc::ptr_eq(&s.state, &self.state)),
+                            "pass {} reads its own surface's output: make the pass persistent instead",
+                            p.name
+                        );
+                    }
+                    images.push(image);
+                }
+                draws.push(DrawFrame { viewport: d.viewport, blocks, images, blend: d.blend.unwrap_or(p.pass.blend), constant: d.constant });
             }
             let target = match p.pass.size {
                 TargetSize::Scale(s) => size.map(|v| ((v as f32 * s).round() as u32).max(1)),
                 TargetSize::Fixed(w, h) => [w.max(1), h.max(1)],
             };
-            for read in &p.reads {
-                if let Read::Image(name) = read {
-                    ensure!(frame.images.contains_key(name), "pass {} reads image {name}, which the frame doesn't give", p.name);
-                }
-            }
             passes.push(PassFrame {
                 size: target,
-                blocks,
+                draws,
                 vertices: frame.vertices.get(&i).cloned(),
                 instances: frame.instances.get(&i).copied().unwrap_or(p.capacity),
             });
         }
-        Ok(Arc::new(Snapshot { surface: self.clone(), size, passes, images: frame.images }))
+        Ok(Arc::new(Snapshot { surface: self.clone(), size, passes }))
     }
 
     /// Paints into logical `bounds` with uniforms by name, at the size GPUI snaps them to.
@@ -672,10 +841,28 @@ impl Surface {
 #[derive(Clone, Debug)]
 pub(crate) struct PassFrame {
     pub size: [u32; 2],
-    /// Packed uniform blocks: vertex, fragment.
-    pub blocks: [Vec<u32>; 2],
+    pub draws: Vec<DrawFrame>,
     pub vertices: Option<Vec<f32>>,
     pub instances: usize,
+}
+
+/// One draw of a pass, resolved.
+#[derive(Clone, Debug)]
+pub(crate) struct DrawFrame {
+    pub viewport: Option<[f32; 4]>,
+    /// Packed uniform blocks: vertex, fragment.
+    pub blocks: [Vec<u32>; 2],
+    /// Per sampler: the image it reads, or `None` to read the pass it's bound to.
+    pub images: Vec<Option<Image>>,
+    pub blend: Blend,
+    pub constant: f32,
+}
+
+impl DrawFrame {
+    /// The viewport (x, y, width, height) in a target of `size`.
+    pub fn rect(&self, size: [u32; 2]) -> [f32; 4] {
+        self.viewport.unwrap_or([0., 0., size[0] as f32, size[1] as f32])
+    }
 }
 
 /// A frame of a surface, ready to draw (and to draw again when GPUI replays the scene).
@@ -683,7 +870,6 @@ pub struct Snapshot {
     pub(crate) surface: Surface,
     pub(crate) size: [u32; 2],
     pub(crate) passes: Vec<PassFrame>,
-    pub(crate) images: HashMap<String, Image>,
 }
 
 impl std::fmt::Debug for Snapshot {
@@ -759,6 +945,21 @@ uniform vec4 u_colour;
 void main() { gl_FragColor = u_colour; }";
 
     #[test]
+    fn regression_rejects_short_image_before_upload() {
+        let pass = Pass::new(Program::fragment(BLUR).unwrap()).input("u_src", Input::image("source"));
+        let effect = Effect::new().pass("blur", pass).build().unwrap();
+        let mut image = Image::float(2, 2, 1, Arc::new(vec![0.; 4]), 1).unwrap();
+        let frame = |image| effect.frame().values(&[("u_dir", &[0., 0.])]).image("source", image);
+        let surface = effect.surface();
+        surface.snapshot([2, 2], frame(image.clone())).unwrap();
+        if let ImageData::Float { height, .. } = &mut image.data {
+            *height = 3;
+        }
+        // Never submit the malformed buffer to a graphics API.
+        assert!(surface.snapshot([2, 2], frame(image)).is_err());
+    }
+
+    #[test]
     fn effects_resolve_inputs_and_share_uniform_slots() {
         let blur = Arc::new(Program::fragment(BLUR).unwrap());
         let effect = Effect::new()
@@ -776,7 +977,7 @@ void main() { gl_FragColor = u_colour; }";
         let frame = effect.frame().values(&[("u_colour", &[1., 0., 0., 1.])]).set(dir, &[0.01, 0.]);
         let snapshot = surface.snapshot([100, 50], frame).unwrap();
         assert_eq!(snapshot.passes[1].size, [50, 25]);
-        assert_eq!(f32::from_bits(snapshot.passes[0].blocks[1][0]), 1.);
+        assert_eq!(f32::from_bits(snapshot.passes[0].draws[0].blocks[1][0]), 1.);
     }
 
     #[test]
@@ -809,7 +1010,7 @@ void main() { gl_FragColor = u_colour; }";
             let v = if exp == 0 { frac / 1024. * 2f32.powi(-14) } else { (1. + frac / 1024.) * 2f32.powi(exp - 15) };
             if sign == 1 { -v } else { v }
         };
-        for v in [0., 1., -1., 0.5, 0.488, -0.0731, 3.14159, 1e-5, 65504.] {
+        for v in [0., 1., -1., 0.5, 0.488, -0.0731, 3.25, 1e-5, 65504.] {
             let got = back(to_half(v));
             assert!((got - v).abs() <= v.abs() / 1024. + 1e-7, "{v} came back {got}");
         }

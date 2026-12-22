@@ -6,8 +6,8 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use anyhow::{Context as _, Result};
 
-use super::{previous, written};
-use crate::{Address, Blend, Filter, Format, Read, Snapshot, StageCode, Topology};
+use super::{Uploads, previous, written};
+use crate::{Address, Blend, Filter, Format, Image, ImageData, Read, Snapshot, StageCode, Topology};
 
 pub(crate) const NAME: &str = "wgpu";
 
@@ -16,17 +16,94 @@ pub(crate) const NAME: &str = "wgpu";
 pub struct Frame(pub Arc<Snapshot>);
 
 struct Pipeline {
-    pipeline: wgpu::RenderPipeline,
+    /// Render pipelines by blend mode, made as draws ask for them.
+    variants: Vec<(Blend, wgpu::RenderPipeline)>,
+    vs: wgpu::ShaderModule,
+    fs: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     streams: Vec<wgpu::Buffer>,
     indices: Option<(wgpu::Buffer, u32)>,
 }
 
+impl Pipeline {
+    /// Makes the render pipeline for `blend` if there isn't one.
+    fn variant(&mut self, device: &wgpu::Device, pass: &crate::effect::BuiltPass, blend: Blend) {
+        if self.variants.iter().any(|(b, _)| *b == blend) {
+            return;
+        }
+        let program = &pass.pass.program;
+        let mut attributes: Vec<Vec<wgpu::VertexAttribute>> = Vec::new();
+        let mut location = 0;
+        for s in &pass.pass.streams {
+            let mut offset = 0;
+            let mut list = Vec::new();
+            for &w in &s.widths {
+                list.push(wgpu::VertexAttribute {
+                    format: [wgpu::VertexFormat::Float32, wgpu::VertexFormat::Float32x2, wgpu::VertexFormat::Float32x3, wgpu::VertexFormat::Float32x4][w - 1],
+                    offset,
+                    shader_location: location,
+                });
+                offset += 4 * w as u64;
+                location += 1;
+            }
+            attributes.push(list);
+        }
+        let buffers: Vec<Option<wgpu::VertexBufferLayout>> = pass
+            .pass
+            .streams
+            .iter()
+            .zip(&attributes)
+            .map(|(s, attributes)| {
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: 4 * s.widths.iter().sum::<usize>() as u64,
+                    step_mode: if s.per_instance { wgpu::VertexStepMode::Instance } else { wgpu::VertexStepMode::Vertex },
+                    attributes,
+                })
+            })
+            .collect();
+        let strip = pass.pass.topology == Topology::TriangleStrip;
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(&pass.name),
+            layout: Some(&self.pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.vs,
+                entry_point: Some(&program.vertex.entry),
+                compilation_options: Default::default(),
+                buffers: &buffers,
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: if strip { wgpu::PrimitiveTopology::TriangleStrip } else { wgpu::PrimitiveTopology::TriangleList },
+                // An indexed strip names its index format.
+                strip_index_format: (strip && pass.pass.indices.is_some()).then_some(wgpu::IndexFormat::Uint32),
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.fs,
+                entry_point: Some(&program.fragment.entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: texture_format(pass.pass.format),
+                    blend: blend_state(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.variants.push((blend, pipeline));
+    }
+}
+
 #[derive(Default)]
 struct Cache {
     device: Option<wgpu::Device>,
     pipelines: Vec<Pipeline>,
+    images: Uploads<wgpu::TextureView>,
 }
 
 struct Target {
@@ -41,11 +118,12 @@ struct State {
     device: Option<wgpu::Device>,
     frame: u64,
     targets: Vec<[Option<Target>; 2]>,
-    /// Per pass: its vertex and fragment uniform buffers.
+    /// Per pass: its vertex and fragment uniform buffers, a block per draw.
     blocks: Vec<[Option<wgpu::Buffer>; 2]>,
     /// Per pass: a buffer for its replaced first stream.
     dynamic: HashMap<usize, wgpu::Buffer>,
-    images: HashMap<String, (u64, wgpu::TextureView)>,
+    /// The last frame's output, for other surfaces that read it.
+    output: Option<wgpu::TextureView>,
 }
 
 fn texture_format(format: Format) -> wgpu::TextureFormat {
@@ -61,9 +139,11 @@ fn blend_state(blend: Blend) -> Option<wgpu::BlendState> {
     Some(match blend {
         Blend::Replace => return None,
         Blend::Alpha => wgpu::BlendState { color: c(F::SrcAlpha, F::OneMinusSrcAlpha), alpha: c(F::One, F::OneMinusSrcAlpha) },
+        Blend::SrcAlpha => wgpu::BlendState { color: c(F::SrcAlpha, F::OneMinusSrcAlpha), alpha: c(F::SrcAlpha, F::OneMinusSrcAlpha) },
         Blend::Premultiplied => wgpu::BlendState { color: c(F::One, F::OneMinusSrcAlpha), alpha: c(F::One, F::OneMinusSrcAlpha) },
         Blend::Additive => wgpu::BlendState { color: c(F::One, F::One), alpha: c(F::One, F::One) },
         Blend::Coverage => wgpu::BlendState { color: c(F::One, F::Zero), alpha: c(F::One, F::OneMinusSrcAlpha) },
+        Blend::Constant => wgpu::BlendState { color: c(F::Constant, F::OneMinusConstant), alpha: c(F::One, F::Zero) },
     })
 }
 
@@ -121,67 +201,6 @@ fn build(device: &wgpu::Device, snapshot: &Snapshot) -> Result<Vec<Pipeline>> {
             immediate_size: 0,
         });
         let (vs, fs) = (module(device, &program.vertex), module(device, &program.fragment));
-        let mut attributes: Vec<Vec<wgpu::VertexAttribute>> = Vec::new();
-        let mut location = 0;
-        for s in &p.pass.streams {
-            let mut offset = 0;
-            let mut list = Vec::new();
-            for &w in &s.widths {
-                list.push(wgpu::VertexAttribute {
-                    format: [wgpu::VertexFormat::Float32, wgpu::VertexFormat::Float32x2, wgpu::VertexFormat::Float32x3, wgpu::VertexFormat::Float32x4][w - 1],
-                    offset,
-                    shader_location: location,
-                });
-                offset += 4 * w as u64;
-                location += 1;
-            }
-            attributes.push(list);
-        }
-        let buffers: Vec<Option<wgpu::VertexBufferLayout>> = p
-            .pass
-            .streams
-            .iter()
-            .zip(&attributes)
-            .map(|(s, attributes)| {
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: 4 * s.widths.iter().sum::<usize>() as u64,
-                    step_mode: if s.per_instance { wgpu::VertexStepMode::Instance } else { wgpu::VertexStepMode::Vertex },
-                    attributes,
-                })
-            })
-            .collect();
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(&p.name),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &vs,
-                entry_point: Some(&program.vertex.entry),
-                compilation_options: Default::default(),
-                buffers: &buffers,
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: match p.pass.topology {
-                    Topology::TriangleStrip => wgpu::PrimitiveTopology::TriangleStrip,
-                    Topology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
-                },
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &fs,
-                entry_point: Some(&program.fragment.entry),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: texture_format(p.pass.format),
-                    blend: blend_state(p.pass.blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
         let address = match p.pass.address {
             Address::Clamp => wgpu::AddressMode::ClampToEdge,
             Address::Repeat => wgpu::AddressMode::Repeat,
@@ -220,7 +239,9 @@ fn build(device: &wgpu::Device, snapshot: &Snapshot) -> Result<Vec<Pipeline>> {
             });
             (buffer, i.len() as u32)
         });
-        pipelines.push(Pipeline { pipeline, layout, sampler, streams, indices });
+        let mut pipeline = Pipeline { variants: Vec::new(), vs, fs, pipeline_layout, layout, sampler, streams, indices };
+        pipeline.variant(device, p, p.pass.blend);
+        pipelines.push(pipeline);
     }
     Ok(pipelines)
 }
@@ -254,15 +275,60 @@ impl gpui_renderer_wgpu::WgpuSurfacePass for Frame {
         let snapshot = &self.0;
         snapshot.with_cache(NAME, Cache::default, |cache| {
             if cache.device.as_ref() != Some(device) || cache.pipelines.is_empty() {
-                *cache = Cache { device: Some(device.clone()), pipelines: build(device, snapshot)? };
+                *cache = Cache { device: Some(device.clone()), pipelines: build(device, snapshot)?, images: Uploads::default() };
             }
+            cache.images.prune();
             snapshot.with_state(NAME, State::default, |state| {
                 if state.device.as_ref() != Some(device) {
                     *state = State { device: Some(device.clone()), ..Default::default() };
                 }
-                draw(device, queue, encoder, snapshot, &cache.pipelines, state)
+                draw(device, queue, encoder, snapshot, cache, state)
             })
         })
+    }
+}
+
+fn upload(device: &wgpu::Device, queue: &wgpu::Queue, image: &Image) -> wgpu::TextureView {
+    let (w, h) = image.size();
+    let (bytes, pitch) = image.bytes();
+    let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("gpui-webgl image"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: match &image.data {
+            ImageData::Rgba8 { bgra: true, .. } => wgpu::TextureFormat::Bgra8Unorm,
+            ImageData::Float { channels: 1, .. } => wgpu::TextureFormat::R16Float,
+            ImageData::Float { .. } => wgpu::TextureFormat::Rgba16Float,
+            _ => wgpu::TextureFormat::Rgba8Unorm,
+        },
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        &bytes,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: None },
+        size,
+    );
+    texture.create_view(&Default::default())
+}
+
+/// `image`'s view on `device`: its upload, or another surface's output.
+fn image_view(device: &wgpu::Device, queue: &wgpu::Queue, images: &mut Uploads<wgpu::TextureView>, image: &Image) -> Result<Option<wgpu::TextureView>> {
+    match &image.data {
+        ImageData::Surface(surface) => {
+            let map = surface.state.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            Ok(map
+                .get(NAME)
+                .and_then(|s| s.downcast_ref::<State>())
+                .filter(|s| s.device.as_ref() == Some(device))
+                .and_then(|s| s.output.clone()))
+        }
+        _ => images.get(image, |image| Ok(upload(device, queue, image))).map(Some),
     }
 }
 
@@ -271,7 +337,7 @@ fn draw(
     queue: &wgpu::Queue,
     encoder: &mut wgpu::CommandEncoder,
     snapshot: &Snapshot,
-    pipelines: &[Pipeline],
+    cache: &mut Cache,
     state: &mut State,
 ) -> Result<gpui_renderer_wgpu::WgpuTexture> {
     let effect = snapshot.effect();
@@ -279,38 +345,8 @@ fn draw(
     let n = effect.passes.len();
     state.targets.resize_with(n, Default::default);
     state.blocks.resize_with(n, Default::default);
-    for (name, image) in &snapshot.images {
-        if state.images.get(name).is_some_and(|(stamp, _)| *stamp == image.stamp) {
-            continue;
-        }
-        let (w, h) = image.size();
-        let (bytes, pitch) = image.bytes();
-        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("gpui-webgl image"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: match &image.data {
-                crate::ImageData::Rgba8 { bgra: true, .. } => wgpu::TextureFormat::Bgra8Unorm,
-                crate::ImageData::Rgba8 { .. } => wgpu::TextureFormat::Rgba8Unorm,
-                crate::ImageData::Float { channels: 1, .. } => wgpu::TextureFormat::R16Float,
-                crate::ImageData::Float { .. } => wgpu::TextureFormat::Rgba16Float,
-            },
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        queue.write_texture(
-            texture.as_image_copy(),
-            &bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: None },
-            size,
-        );
-        state.images.insert(name.clone(), (image.stamp, texture.create_view(&Default::default())));
-    }
-    for (i, (p, pipeline)) in effect.passes.iter().zip(pipelines).enumerate() {
+    let align = device.limits().min_uniform_buffer_offset_alignment as u64;
+    for (i, (p, pipeline)) in effect.passes.iter().zip(&mut cache.pipelines).enumerate() {
         let data = &snapshot.passes[i];
         let w = written(p.pass.persistent, frame);
         let fresh = state.targets[i][w].as_ref().is_some_and(|t| t.size == data.size && t.format == p.pass.format);
@@ -321,62 +357,80 @@ fn draw(
         }
         let load = match p.pass.clear {
             Some([r, g, b, a]) => wgpu::LoadOp::Clear(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: a as f64 }),
-            None if new_target => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
             None => {
-                if p.pass.persistent {
-                    // Draw over last frame's output, which the other target holds.
-                    let out = state.targets[i][w].as_ref().unwrap();
-                    if let Some(last) = state.targets[i][previous(frame)].as_ref().filter(|t| t.size == out.size && t.format == out.format) {
+                // A persistent pass draws over last frame's output, which the other target
+                // holds; a new target with nothing to copy starts clear.
+                let out = state.targets[i][w].as_ref().unwrap();
+                let last = state.targets[i][previous(frame)].as_ref().filter(|t| p.pass.persistent && t.size == out.size && t.format == out.format);
+                match last {
+                    Some(last) => {
                         encoder.copy_texture_to_texture(
                             last.texture.as_image_copy(),
                             out.texture.as_image_copy(),
                             wgpu::Extent3d { width: out.size[0], height: out.size[1], depth_or_array_layers: 1 },
                         );
+                        wgpu::LoadOp::Load
                     }
+                    None if new_target => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    None => wgpu::LoadOp::Load,
                 }
-                wgpu::LoadOp::Load
             }
         };
         let program = &p.pass.program;
-        let mut entries: Vec<wgpu::BindGroupEntry> = Vec::new();
+        // Each draw's blocks, `align` apart in one buffer per stage.
+        let mut sizes = [0u64; 2];
         for (stage, code) in [&program.vertex, &program.fragment].into_iter().enumerate() {
             if code.block_size == 0 {
                 continue;
             }
-            let buffer = state.blocks[i][stage].get_or_insert_with(|| {
-                device.create_buffer(&wgpu::BufferDescriptor {
+            let size = (code.block_size as u64).next_multiple_of(16);
+            sizes[stage] = size;
+            let step = size.next_multiple_of(align);
+            let wanted = step * data.draws.len().max(1) as u64;
+            let slot = &mut state.blocks[i][stage];
+            if slot.as_ref().is_none_or(|b| b.size() < wanted) {
+                *slot = Some(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("gpui-webgl uniforms"),
-                    size: code.block_size.next_multiple_of(16) as u64,
+                    size: wanted,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                })
-            });
-            queue.write_buffer(buffer, 0, as_bytes(&data.blocks[stage]));
-        }
-        let mut views = Vec::new();
-        for read in &p.reads {
-            let view = match read {
-                Read::Pass(k) => state.targets[*k][written(effect.passes[*k].pass.persistent, frame)].as_ref().map(|t| t.view.clone()),
-                Read::Previous(k) => state.targets[*k][previous(frame)].as_ref().map(|t| t.view.clone()),
-                Read::Image(name) => state.images.get(name).map(|(_, v)| v.clone()),
-            };
-            // Nothing to read yet (a persistent pass's first frame): a clear texture.
-            let view = match view {
-                Some(v) => v,
-                None => target(device, [1, 1], Format::Rgba8).view,
-            };
-            views.push(view);
-        }
-        for (stage, buffer) in state.blocks[i].iter().enumerate() {
-            if let Some(buffer) = buffer {
-                entries.push(wgpu::BindGroupEntry { binding: stage as u32, resource: buffer.as_entire_binding() });
+                }));
+            }
+            let buffer = slot.as_ref().unwrap();
+            for (k, d) in data.draws.iter().enumerate() {
+                queue.write_buffer(buffer, k as u64 * step, as_bytes(&d.blocks[stage]));
             }
         }
-        for (j, view) in views.iter().enumerate() {
-            entries.push(wgpu::BindGroupEntry { binding: 2 + 2 * j as u32, resource: wgpu::BindingResource::TextureView(view) });
-            entries.push(wgpu::BindGroupEntry { binding: 3 + 2 * j as u32, resource: wgpu::BindingResource::Sampler(&pipeline.sampler) });
+        let mut groups = Vec::with_capacity(data.draws.len());
+        for (k, d) in data.draws.iter().enumerate() {
+            pipeline.variant(device, p, d.blend);
+            let mut views = Vec::new();
+            for (read, image) in p.reads.iter().zip(&d.images) {
+                let view = match (image, read) {
+                    (Some(image), _) => image_view(device, queue, &mut cache.images, image)?,
+                    (None, Read::Pass(k)) => state.targets[*k][written(effect.passes[*k].pass.persistent, frame)].as_ref().map(|t| t.view.clone()),
+                    (None, Read::Previous(k)) => state.targets[*k][previous(frame)].as_ref().map(|t| t.view.clone()),
+                    (None, Read::Image(_)) => None,
+                };
+                // Nothing to read yet (a persistent pass's first frame): a clear texture.
+                views.push(view.unwrap_or_else(|| target(device, [1, 1], Format::Rgba8).view));
+            }
+            let mut entries: Vec<wgpu::BindGroupEntry> = Vec::new();
+            for (stage, buffer) in state.blocks[i].iter().enumerate() {
+                if let (Some(buffer), Some(size)) = (buffer, wgpu::BufferSize::new(sizes[stage])) {
+                    let offset = k as u64 * sizes[stage].next_multiple_of(align);
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: stage as u32,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset, size: Some(size) }),
+                    });
+                }
+            }
+            for (j, view) in views.iter().enumerate() {
+                entries.push(wgpu::BindGroupEntry { binding: 2 + 2 * j as u32, resource: wgpu::BindingResource::TextureView(view) });
+                entries.push(wgpu::BindGroupEntry { binding: 3 + 2 * j as u32, resource: wgpu::BindingResource::Sampler(&pipeline.sampler) });
+            }
+            groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("gpui-webgl"), layout: &pipeline.layout, entries: &entries }));
         }
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("gpui-webgl"), layout: &pipeline.layout, entries: &entries });
         if let Some(vertices) = &data.vertices {
             let buffer = state.dynamic.entry(i).or_insert_with(|| {
                 device.create_buffer(&wgpu::BufferDescriptor {
@@ -399,8 +453,6 @@ fn draw(
             })],
             ..Default::default()
         });
-        pass.set_pipeline(&pipeline.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
         for (slot, buffer) in pipeline.streams.iter().enumerate() {
             let buffer = match (slot, state.dynamic.get(&i)) {
                 (0, Some(dynamic)) if data.vertices.is_some() => dynamic,
@@ -408,18 +460,28 @@ fn draw(
             };
             pass.set_vertex_buffer(slot as u32, buffer.slice(..));
         }
-        let instances = 0..data.instances as u32;
-        match &pipeline.indices {
-            Some((buffer, count)) => {
-                pass.set_index_buffer(buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..*count, 0, instances);
+        if let Some((buffer, _)) = &pipeline.indices {
+            pass.set_index_buffer(buffer.slice(..), wgpu::IndexFormat::Uint32);
+        }
+        for (d, group) in data.draws.iter().zip(&groups) {
+            let variant = &pipeline.variants.iter().find(|(b, _)| *b == d.blend).context("no pipeline")?.1;
+            pass.set_pipeline(variant);
+            pass.set_bind_group(0, group, &[]);
+            let [x, y, width, height] = d.rect(data.size);
+            pass.set_viewport(x, y, width, height, 0., 1.);
+            let k = d.constant as f64;
+            pass.set_blend_constant(wgpu::Color { r: k, g: k, b: k, a: k });
+            let instances = 0..data.instances as u32;
+            match &pipeline.indices {
+                Some((_, count)) => pass.draw_indexed(0..*count, 0, instances),
+                None => pass.draw(0..p.vertices as u32, instances),
             }
-            None => pass.draw(0..p.vertices as u32, instances),
         }
     }
     let last = n - 1;
     let output = state.targets[last][written(effect.passes[last].pass.persistent, frame)].as_ref().context("no output")?;
     state.frame += 1;
+    state.output = Some(output.view.clone());
     gpui_renderer_wgpu::WgpuTexture::new(device, &output.texture)
 }
 
@@ -521,6 +583,29 @@ void main() { gl_FragColor = texture2D(u_src, v_uv); }";
     }
 
     #[test]
+    fn regression_persistent_load_keeps_the_first_frame() {
+        let (device, queue) = device();
+        let program = Program::fragment("precision mediump float;\nvoid main() { gl_FragColor = vec4(0.25); }").unwrap();
+        let pass = Pass::new(program).persistent().clear(None).blend(Blend::Additive);
+        let effect = Effect::new().pass("sum", pass).build().unwrap();
+        let surface = effect.surface();
+        for expected in [64, 128, 192] {
+            near(run_on(&device, &queue, &surface, [2, 2], effect.frame())[0], [expected; 4]);
+        }
+    }
+
+    #[test]
+    fn regression_indexed_strip_covers_the_quad() {
+        let (device, queue) = device();
+        let program = Program::fragment("precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0); }").unwrap();
+        let pass = Pass::new(program).indexed(vec![0, 1, 2, 3]);
+        let effect = Effect::new().pass("quad", pass).build().unwrap();
+        for pixel in run_on(&device, &queue, &effect.surface(), [2, 2], effect.frame()) {
+            near(pixel, [255; 4]);
+        }
+    }
+
+    #[test]
     fn additive_instances_and_feedback() {
         let (device, queue) = device();
         let vs = "attribute vec2 position;
@@ -595,5 +680,36 @@ void main() { gl_FragColor = vec4(v_height, 0.0, 0.0, 1.0); }";
         let texels = run_on(&device, &queue, &effect.surface(), [8, 2], frame);
         near(texels[0], [70, 0, 0, 255]);
         near(texels[7], [185, 0, 0, 255]);
+    }
+
+    #[test]
+    fn draws_flips_shared_uploads_and_surface_reads() {
+        let (device, queue) = device();
+        let solid = Effect::fragment("precision mediump float;
+uniform vec4 u_colour;
+void main() { gl_FragColor = u_colour; }").unwrap();
+        let draws = [
+            crate::Draw::new().viewport([0., 0., 2., 2.]).values(&[("u_colour", &[1., 0., 0., 1.])]),
+            crate::Draw::new().viewport([2., 0., 2., 2.]).values(&[("u_colour", &[0., 1., 0., 1.])]),
+            crate::Draw::new().values(&[("u_colour", &[1., 1., 1., 1.])]).blend(Blend::Constant).constant(0.25),
+        ];
+        let texels = run_on(&device, &queue, &solid.surface(), [4, 2], solid.frame().draws("main", draws).unwrap());
+        near(texels[0], [255, 64, 64, 255]);
+        near(texels[3], [64, 255, 64, 255]);
+
+        let copy = Effect::new()
+            .pass("copy", Pass::new(Program::fragment(COPY).unwrap()).input("u_src", Input::image("src")).filter(Filter::Nearest))
+            .build()
+            .unwrap();
+        let picture = Arc::new(image::RgbaImage::from_fn(2, 2, |_, y| if y == 0 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) }));
+        let flipped = || copy.frame().image("src", Image::rgba(picture.clone(), 1).flip_y());
+        let (a, b) = (copy.surface(), copy.surface());
+        near(run_on(&device, &queue, &a, [2, 2], flipped())[0], [0, 0, 255, 255]);
+        near(run_on(&device, &queue, &b, [2, 2], flipped())[0], [0, 0, 255, 255]);
+        let uploads = || copy.caches.lock().unwrap()[NAME].downcast_ref::<Cache>().unwrap().images.map.len();
+        assert_eq!(uploads(), 1, "both surfaces drew from one upload");
+        let texels = run_on(&device, &queue, &copy.surface(), [2, 2], copy.frame().image("src", Image::surface(&a)));
+        near(texels[0], [0, 0, 255, 255]);
+        near(texels[2], [255, 0, 0, 255]);
     }
 }

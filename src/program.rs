@@ -22,7 +22,7 @@ pub enum UniformType {
     Float(u32),
     /// `int`, `ivecN`.
     Int(u32),
-    /// `matCxR`: columns, rows; each column takes 16 bytes.
+    /// `matCxR`: columns, rows; columns 16 bytes apart (8 with two rows, as WGSL has them).
     Matrix(u32, u32),
 }
 
@@ -79,9 +79,11 @@ impl Uniform {
                     }
                 }
                 UniformType::Matrix(columns, rows) => {
+                    // naga aligns a column as a vector of its rows: two rows 8 bytes apart.
+                    let column = if rows == 2 { 2 } else { 4 };
                     for c in 0..columns as usize {
                         for r in 0..rows as usize {
-                            block[base + c * 4 + r] = chunk[c * rows as usize + r].to_bits();
+                            block[base + c * column + r] = chunk[c * rows as usize + r].to_bits();
                         }
                     }
                 }
@@ -420,6 +422,11 @@ void main() {
     }
 
     #[test]
+    fn regression_precision_preserves_the_following_statement() {
+        Program::fragment("precision mediump float; void main() { gl_FragColor = vec4(1.0); }").unwrap();
+    }
+
+    #[test]
     fn errors_name_the_line_of_the_shader_as_written() {
         let fs = "precision mediump float;
 uniform float u_gain;
@@ -447,6 +454,23 @@ void main() { gl_FragColor = texture2D(u_colour, vec2(0.5)); }";
         assert_eq!(p.vertex.samplers, [(0, "u_height".to_string())]);
         assert_eq!(p.fragment.samplers, [(1, "u_colour".to_string())]);
         assert_eq!(p.samplers(), ["u_height", "u_colour"]);
+    }
+
+    #[test]
+    fn regression_wgsl_mat2_has_two_word_columns() {
+        let p = Program::wgsl(
+            "struct Params { transform: mat2x2<f32> }
+@group(0) @binding(0) var<uniform> params: Params;
+@vertex fn vs(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
+    return vec4(params.transform * pos, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }",
+        )
+        .unwrap();
+        let mut block = vec![0; p.vertex.block_size as usize / 4];
+        let values = [1f32, 2., 3., 4.];
+        p.vertex.uniforms[0].pack(&values, &mut block).unwrap();
+        assert_eq!(block[..4], values.map(f32::to_bits));
     }
 
     #[test]

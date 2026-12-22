@@ -21,8 +21,8 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::*;
 
-use super::{previous, written};
-use crate::{Address, Blend, Effect, Filter, Format, Program, Read, Snapshot, StageCode, Topology};
+use super::{Uploads, previous, written};
+use crate::{Address, Blend, Effect, Filter, Format, Image, ImageData, Program, Read, Snapshot, StageCode, Topology};
 
 pub(crate) const NAME: &str = "metal";
 
@@ -58,7 +58,7 @@ pub(crate) fn prewarm_effect(effect: &Effect) {
     if let Some(cache) = entry.downcast_mut::<Cache>() {
         if cache.device != id || cache.pipelines.is_empty() {
             if let Ok(pipelines) = build(&device, effect) {
-                *cache = Cache { device: id, pipelines };
+                *cache = Cache { device: id, pipelines, images: Uploads::default() };
             }
         }
     }
@@ -112,16 +112,49 @@ fn function(device: &Device, code: &StageCode) -> Result<Obj<dyn MTLFunction>> {
 }
 
 struct Pipeline {
-    state: Obj<dyn MTLRenderPipelineState>,
+    /// Pipeline states by blend mode, made as draws ask for them from `desc`.
+    states: Vec<(Blend, Obj<dyn MTLRenderPipelineState>)>,
+    desc: Retained<MTLRenderPipelineDescriptor>,
     sampler: Obj<dyn MTLSamplerState>,
     streams: Vec<Obj<dyn MTLBuffer>>,
     indices: Option<(Obj<dyn MTLBuffer>, usize)>,
+}
+
+impl Pipeline {
+    /// The pipeline state blending by `blend`, made the first time.
+    fn state(&mut self, device: &Device, blend: Blend) -> Result<Obj<dyn MTLRenderPipelineState>> {
+        if let Some((_, state)) = self.states.iter().find(|(b, _)| *b == blend) {
+            return Ok(state.clone());
+        }
+        // SAFETY: colour attachment zero always exists.
+        let a = unsafe { self.desc.colorAttachments().objectAtIndexedSubscript(0) };
+        let factors = match blend {
+            Blend::Replace => None,
+            Blend::Alpha => Some((MTLBlendFactor::SourceAlpha, MTLBlendFactor::OneMinusSourceAlpha, MTLBlendFactor::One, MTLBlendFactor::OneMinusSourceAlpha)),
+            Blend::SrcAlpha => Some((MTLBlendFactor::SourceAlpha, MTLBlendFactor::OneMinusSourceAlpha, MTLBlendFactor::SourceAlpha, MTLBlendFactor::OneMinusSourceAlpha)),
+            Blend::Premultiplied => Some((MTLBlendFactor::One, MTLBlendFactor::OneMinusSourceAlpha, MTLBlendFactor::One, MTLBlendFactor::OneMinusSourceAlpha)),
+            Blend::Additive => Some((MTLBlendFactor::One, MTLBlendFactor::One, MTLBlendFactor::One, MTLBlendFactor::One)),
+            Blend::Coverage => Some((MTLBlendFactor::One, MTLBlendFactor::Zero, MTLBlendFactor::One, MTLBlendFactor::OneMinusSourceAlpha)),
+            Blend::Constant => Some((MTLBlendFactor::BlendColor, MTLBlendFactor::OneMinusBlendColor, MTLBlendFactor::One, MTLBlendFactor::Zero)),
+        };
+        a.setBlendingEnabled(factors.is_some());
+        if let Some((src, dst, src_a, dst_a)) = factors {
+            a.setSourceRGBBlendFactor(src);
+            a.setDestinationRGBBlendFactor(dst);
+            a.setSourceAlphaBlendFactor(src_a);
+            a.setDestinationAlphaBlendFactor(dst_a);
+        }
+        let state = device.newRenderPipelineStateWithDescriptor_error(&self.desc).map_err(|e| anyhow::anyhow!("linking a pipeline: {e:?}"))?;
+        self.states.push((blend, state.clone()));
+        Ok(state)
+    }
 }
 
 #[derive(Default)]
 struct Cache {
     device: u64,
     pipelines: Vec<Pipeline>,
+    images: Uploads<Obj<dyn MTLTexture>>,
 }
 
 struct Target {
@@ -141,9 +174,10 @@ struct State {
     device: u64,
     frame: u64,
     targets: Vec<[Option<Target>; 2]>,
-    images: HashMap<String, (u64, Obj<dyn MTLTexture>)>,
     /// Per pass: buffers for its replaced first stream.
     pool: HashMap<usize, Vec<Pooled>>,
+    /// The last frame's output, for other surfaces that read it.
+    output: Option<Obj<dyn MTLTexture>>,
 }
 
 // SAFETY: Metal objects are thread-safe to retain and release; they're encoded only on
@@ -193,21 +227,6 @@ fn build(device: &Device, effect: &Effect) -> Result<Vec<Pipeline>> {
         // SAFETY: colour attachment zero always exists.
         let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
         a.setPixelFormat(pixel_format(p.pass.format));
-        let factors = match p.pass.blend {
-            Blend::Replace => None,
-            Blend::Alpha => Some((MTLBlendFactor::SourceAlpha, MTLBlendFactor::OneMinusSourceAlpha, MTLBlendFactor::One, MTLBlendFactor::OneMinusSourceAlpha)),
-            Blend::Premultiplied => Some((MTLBlendFactor::One, MTLBlendFactor::OneMinusSourceAlpha, MTLBlendFactor::One, MTLBlendFactor::OneMinusSourceAlpha)),
-            Blend::Additive => Some((MTLBlendFactor::One, MTLBlendFactor::One, MTLBlendFactor::One, MTLBlendFactor::One)),
-            Blend::Coverage => Some((MTLBlendFactor::One, MTLBlendFactor::Zero, MTLBlendFactor::One, MTLBlendFactor::OneMinusSourceAlpha)),
-        };
-        if let Some((src, dst, src_a, dst_a)) = factors {
-            a.setBlendingEnabled(true);
-            a.setSourceRGBBlendFactor(src);
-            a.setDestinationRGBBlendFactor(dst);
-            a.setSourceAlphaBlendFactor(src_a);
-            a.setDestinationAlphaBlendFactor(dst_a);
-        }
-        let state = device.newRenderPipelineStateWithDescriptor_error(&desc).map_err(|e| anyhow::anyhow!("linking pass {}: {e:?}", p.name))?;
         let sd = MTLSamplerDescriptor::new();
         let filter = match p.pass.filter {
             Filter::Linear => MTLSamplerMinMagFilter::Linear,
@@ -227,7 +246,9 @@ fn build(device: &Device, effect: &Effect) -> Result<Vec<Pipeline>> {
             Some(i) => Some((buffer(device, i)?, i.len())),
             None => None,
         };
-        pipelines.push(Pipeline { state, sampler, streams, indices });
+        let mut pipeline = Pipeline { states: Vec::new(), desc, sampler, streams, indices };
+        pipeline.state(device, p.pass.blend).with_context(|| format!("pass {}", p.name))?;
+        pipelines.push(pipeline);
     }
     Ok(pipelines)
 }
@@ -259,15 +280,46 @@ impl gpui::MetalSurface for Frame {
         let id = device.registryID();
         snapshot.with_cache(NAME, Cache::default, |cache| {
             if cache.device != id || cache.pipelines.is_empty() {
-                *cache = Cache { device: id, pipelines: build(device, snapshot.effect())? };
+                *cache = Cache { device: id, pipelines: build(device, snapshot.effect())?, images: Uploads::default() };
             }
+            cache.images.prune();
             snapshot.with_state(NAME, State::default, |state| {
                 if state.device != id {
                     *state = State { device: id, ..Default::default() };
                 }
-                draw(device, commands, snapshot, &cache.pipelines, state)
+                draw(device, commands, snapshot, cache, state)
             })
         })
+    }
+}
+
+fn upload(device: &Device, image: &Image) -> Result<Obj<dyn MTLTexture>> {
+    let (w, h) = image.size();
+    let (bytes, pitch) = image.bytes();
+    let format = match &image.data {
+        ImageData::Rgba8 { bgra: true, .. } => MTLPixelFormat::BGRA8Unorm,
+        ImageData::Float { channels: 1, .. } => MTLPixelFormat::R16Float,
+        ImageData::Float { .. } => MTLPixelFormat::RGBA16Float,
+        _ => MTLPixelFormat::RGBA8Unorm,
+    };
+    let t = texture(device, [w, h], format, MTLTextureUsage::ShaderRead, MTLStorageMode::Shared)?;
+    let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w as usize, height: h as usize, depth: 1 } };
+    // SAFETY: the pixels hold w * h texels for the call.
+    unsafe {
+        t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::from(&*bytes).cast(), pitch as usize);
+    }
+    Ok(t)
+}
+
+/// `image`'s texture on `device`: its upload, or another surface's output.
+fn image_texture(device: &Device, images: &mut Uploads<Obj<dyn MTLTexture>>, image: &Image) -> Result<Option<Obj<dyn MTLTexture>>> {
+    match &image.data {
+        ImageData::Surface(surface) => {
+            let id = device.registryID();
+            let map = surface.state.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            Ok(map.get(NAME).and_then(|s| s.downcast_ref::<State>()).filter(|s| s.device == id).and_then(|s| s.output.clone()))
+        }
+        _ => images.get(image, |image| upload(device, image)).map(Some),
     }
 }
 
@@ -275,33 +327,13 @@ fn draw(
     device: &Device,
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
     snapshot: &Snapshot,
-    pipelines: &[Pipeline],
+    cache: &mut Cache,
     state: &mut State,
 ) -> Result<Obj<dyn MTLTexture>> {
     let effect = snapshot.effect();
     let frame = state.frame;
     state.targets.resize_with(effect.passes.len(), Default::default);
-    for (name, image) in &snapshot.images {
-        if state.images.get(name).is_some_and(|(stamp, _)| *stamp == image.stamp) {
-            continue;
-        }
-        let (w, h) = image.size();
-        let (bytes, pitch) = image.bytes();
-        let format = match &image.data {
-            crate::ImageData::Rgba8 { bgra: true, .. } => MTLPixelFormat::BGRA8Unorm,
-            crate::ImageData::Rgba8 { .. } => MTLPixelFormat::RGBA8Unorm,
-            crate::ImageData::Float { channels: 1, .. } => MTLPixelFormat::R16Float,
-            crate::ImageData::Float { .. } => MTLPixelFormat::RGBA16Float,
-        };
-        let t = texture(device, [w, h], format, MTLTextureUsage::ShaderRead, MTLStorageMode::Shared)?;
-        let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w as usize, height: h as usize, depth: 1 } };
-        // SAFETY: the pixels hold w * h texels for the call.
-        unsafe {
-            t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::from(&*bytes).cast(), pitch as usize);
-        }
-        state.images.insert(name.clone(), (image.stamp, t));
-    }
-    for (i, (p, pipeline)) in effect.passes.iter().zip(pipelines).enumerate() {
+    for (i, (p, pipeline)) in effect.passes.iter().zip(&mut cache.pipelines).enumerate() {
         let data = &snapshot.passes[i];
         let w = written(p.pass.persistent, frame);
         let fresh = state.targets[i][w].as_ref().is_some_and(|t| t.size == data.size && t.format == p.pass.format);
@@ -313,30 +345,38 @@ fn draw(
         }
         let load = match p.pass.clear {
             Some(c) => Some(c),
-            None if new_target => Some([0.; 4]),
             None => {
-                if p.pass.persistent {
-                    // Draw over last frame's output, which the other target holds.
-                    let out = state.targets[i][w].as_ref().unwrap();
-                    if let Some(last) = state.targets[i][previous(frame)].as_ref().filter(|t| t.size == out.size && t.format == out.format) {
+                // A persistent pass draws over last frame's output, which the other target
+                // holds; a new target with nothing to copy starts clear.
+                let out = state.targets[i][w].as_ref().unwrap();
+                let last = state.targets[i][previous(frame)].as_ref().filter(|t| p.pass.persistent && t.size == out.size && t.format == out.format);
+                match last {
+                    Some(last) => {
                         let blit = commands.blitCommandEncoder().context("blit encoder")?;
                         // SAFETY: same size and format, both private textures on this device.
                         unsafe { blit.copyFromTexture_toTexture(&last.texture, &out.texture) };
                         blit.endEncoding();
+                        None
                     }
+                    None if new_target => Some([0.; 4]),
+                    None => None,
                 }
-                None
             }
         };
-        let views: Vec<Option<Obj<dyn MTLTexture>>> = p
-            .reads
-            .iter()
-            .map(|read| match read {
-                Read::Pass(k) => state.targets[*k][written(effect.passes[*k].pass.persistent, frame)].as_ref().map(|t| t.texture.clone()),
-                Read::Previous(k) => state.targets[*k][previous(frame)].as_ref().map(|t| t.texture.clone()),
-                Read::Image(name) => state.images.get(name).map(|(_, t)| t.clone()),
-            })
-            .collect();
+        let mut draws = Vec::with_capacity(data.draws.len());
+        for d in &data.draws {
+            let state_for = pipeline.state(device, d.blend)?;
+            let mut views = Vec::new();
+            for (read, image) in p.reads.iter().zip(&d.images) {
+                views.push(match (image, read) {
+                    (Some(image), _) => image_texture(device, &mut cache.images, image)?,
+                    (None, Read::Pass(k)) => state.targets[*k][written(effect.passes[*k].pass.persistent, frame)].as_ref().map(|t| t.texture.clone()),
+                    (None, Read::Previous(k)) => state.targets[*k][previous(frame)].as_ref().map(|t| t.texture.clone()),
+                    (None, Read::Image(_)) => None,
+                });
+            }
+            draws.push((d, state_for, views));
+        }
         let vertices = match &data.vertices {
             Some(v) => Some(pooled(device, commands, state.pool.entry(i).or_default(), v)?),
             None => None,
@@ -355,7 +395,6 @@ fn draw(
         }
         a.setStoreAction(MTLStoreAction::Store);
         let e = commands.renderCommandEncoderWithDescriptor(&pass).context("render encoder")?;
-        e.setRenderPipelineState(&pipeline.state);
         // SAFETY: stream lengths were checked when the effect was built and the frame
         // snapshotted; inline bytes are copied at once; the command buffer retains what's bound.
         unsafe {
@@ -363,33 +402,39 @@ fn draw(
                 let b = if s == 0 { vertices.as_ref().unwrap_or(b) } else { b };
                 e.setVertexBuffer_offset_atIndex(Some(b), 0, s + 1);
             }
-            if let Some(x) = data.blocks[0].first() {
-                e.setVertexBytes_length_atIndex(NonNull::from(x).cast(), data.blocks[0].len() * 4, 0);
-            }
-            if let Some(x) = data.blocks[1].first() {
-                e.setFragmentBytes_length_atIndex(NonNull::from(x).cast(), data.blocks[1].len() * 4, 0);
-            }
-            // Either stage may read texture j.
-            for (j, view) in views.iter().enumerate() {
-                e.setVertexTexture_atIndex(view.as_deref(), j);
-                e.setFragmentTexture_atIndex(view.as_deref(), j);
-                e.setVertexSamplerState_atIndex(Some(&pipeline.sampler), j);
-                e.setFragmentSamplerState_atIndex(Some(&pipeline.sampler), j);
-            }
             let primitive = match p.pass.topology {
                 Topology::TriangleStrip => MTLPrimitiveType::TriangleStrip,
                 Topology::TriangleList => MTLPrimitiveType::Triangle,
             };
-            match &pipeline.indices {
-                Some((buffer, count)) => e.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
-                    primitive,
-                    *count,
-                    MTLIndexType::UInt32,
-                    buffer,
-                    0,
-                    data.instances,
-                ),
-                None => e.drawPrimitives_vertexStart_vertexCount_instanceCount(primitive, 0, p.vertices, data.instances),
+            for (d, state_for, views) in &draws {
+                e.setRenderPipelineState(state_for);
+                let [x, y, width, height] = d.rect(data.size);
+                e.setViewport(MTLViewport { originX: x as f64, originY: y as f64, width: width as f64, height: height as f64, znear: 0., zfar: 1. });
+                e.setBlendColorRed_green_blue_alpha(d.constant, d.constant, d.constant, d.constant);
+                if let Some(x) = d.blocks[0].first() {
+                    e.setVertexBytes_length_atIndex(NonNull::from(x).cast(), d.blocks[0].len() * 4, 0);
+                }
+                if let Some(x) = d.blocks[1].first() {
+                    e.setFragmentBytes_length_atIndex(NonNull::from(x).cast(), d.blocks[1].len() * 4, 0);
+                }
+                // Either stage may read texture j.
+                for (j, view) in views.iter().enumerate() {
+                    e.setVertexTexture_atIndex(view.as_deref(), j);
+                    e.setFragmentTexture_atIndex(view.as_deref(), j);
+                    e.setVertexSamplerState_atIndex(Some(&pipeline.sampler), j);
+                    e.setFragmentSamplerState_atIndex(Some(&pipeline.sampler), j);
+                }
+                match &pipeline.indices {
+                    Some((buffer, count)) => e.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
+                        primitive,
+                        *count,
+                        MTLIndexType::UInt32,
+                        buffer,
+                        0,
+                        data.instances,
+                    ),
+                    None => e.drawPrimitives_vertexStart_vertexCount_instanceCount(primitive, 0, p.vertices, data.instances),
+                }
             }
         }
         e.endEncoding();
@@ -397,6 +442,7 @@ fn draw(
     let last = effect.passes.len() - 1;
     let output = state.targets[last][written(effect.passes[last].pass.persistent, frame)].as_ref().context("no output")?.texture.clone();
     state.frame += 1;
+    state.output = Some(output.clone());
     Ok(output)
 }
 
@@ -529,5 +575,30 @@ void main() { gl_FragColor = texture2D(u_last, v_uv) + vec4(0.25, 0.0, 0.0, 0.25
         let texels = run(&surface, [4, 4], mesh.frame().vertices("mesh", right).unwrap()).unwrap();
         near(texels[12], [0; 4]);
         near(texels[15], [255; 4]);
+    }
+
+    #[test]
+    fn draws_place_their_own_uniforms_and_blends() {
+        let effect = Effect::fragment("precision mediump float;\nuniform vec4 u_colour;\nvoid main() { gl_FragColor = u_colour; }").unwrap();
+        let draws = [
+            crate::Draw::new().viewport([0., 0., 2., 2.]).values(&[("u_colour", &[1., 0., 0., 1.])]),
+            crate::Draw::new().viewport([2., 0., 2., 2.]).values(&[("u_colour", &[0., 1., 0., 1.])]),
+            crate::Draw::new().values(&[("u_colour", &[1., 1., 1., 1.])]).blend(Blend::Constant).constant(0.25),
+        ];
+        let Some(texels) = run(&effect.surface(), [4, 2], effect.frame().draws("main", draws).unwrap()) else { return };
+        near(texels[0], [255, 64, 64, 255]);
+        near(texels[3], [64, 255, 64, 255]);
+        // Another surface's output, flipped pictures and one upload for both surfaces.
+        let copy = Effect::new()
+            .pass("copy", Pass::new(Program::fragment(COPY).unwrap()).input("u_src", Input::image("src")).filter(Filter::Nearest))
+            .build()
+            .unwrap();
+        let picture = Arc::new(image::RgbaImage::from_fn(2, 2, |_, y| if y == 0 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) }));
+        let a = copy.surface();
+        near(run(&a, [2, 2], copy.frame().image("src", Image::rgba(picture.clone(), 1).flip_y())).unwrap()[0], [0, 0, 255, 255]);
+        run(&copy.surface(), [2, 2], copy.frame().image("src", Image::rgba(picture.clone(), 1).flip_y()));
+        assert_eq!(copy.caches.lock().unwrap()[NAME].downcast_ref::<Cache>().unwrap().images.map.len(), 1);
+        let texels = run(&copy.surface(), [2, 2], copy.frame().image("src", Image::surface(&a))).unwrap();
+        near(texels[0], [0, 0, 255, 255]);
     }
 }
