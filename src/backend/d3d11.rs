@@ -663,6 +663,141 @@ void main() { gl_FragColor = u_colour; }";
         near(texels[17], [255, 128, 0, 255]);
     }
 
+    /// The paint-surface path on Windows: GPUI runs the effect as a D3D11 surface pass of the
+    /// window's frame and composites its output. `run` above tests the pass alone; this drives
+    /// the real `D3D11Renderer`, as `Window::paint_gpu_surface` does.
+    struct GpuiRenderer {
+        renderer: gpui_renderer_d3d11::D3D11Renderer,
+        hwnd: windows::Win32::Foundation::HWND,
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        side: i32,
+    }
+
+    impl GpuiRenderer {
+        fn new(side: i32) -> Self {
+            use gpui::{DevicePixels, size};
+            use gpui_renderer_d3d11::{D3D11Session, FontRenderingParams};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP,
+            };
+            use windows::core::w;
+            // SAFETY: a hidden popup, destroyed in `drop` on this thread.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    side,
+                    side,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("a hidden window");
+            let session = D3D11Session::new(true).expect("a D3D11 session");
+            let mut renderer = session
+                .create_renderer(
+                    hwnd,
+                    FontRenderingParams {
+                        gamma_ratios: [0.; 4],
+                        grayscale_enhanced_contrast: 1.,
+                        subpixel_enhanced_contrast: 1.,
+                        is_bgr: false,
+                    },
+                )
+                .expect("a D3D11 renderer");
+            renderer.resize(size(DevicePixels(side), DevicePixels(side)));
+            let (device, context) = renderer.device().expect("the window's device");
+            Self { renderer, hwnd, device, context, side }
+        }
+
+        fn context(&self) -> gpui::GpuContext {
+            gpui::GpuContext::D3D11 { device: self.device.clone(), context: self.context.clone() }
+        }
+
+        /// Paints `source` over the whole window and returns the frame.
+        fn paint(&mut self, source: gpui::SurfaceSource) -> image::RgbaImage {
+            use gpui::{
+                AlphaMode, Bounds, ContentMask, Corners, PaintSurface, ScaledPixels, Scene,
+                WindowBackgroundAppearance, point, size,
+            };
+            let side = self.side as f32;
+            let bounds = Bounds {
+                origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                size: size(ScaledPixels(side), ScaledPixels(side)),
+            };
+            let mut scene = Scene::default();
+            scene.insert_primitive(PaintSurface {
+                order: 0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                corner_radii: Corners::default(),
+                opacity: 1.,
+                alpha_mode: AlphaMode::Straight,
+                source,
+            });
+            scene.finish();
+            self.renderer
+                .render_to_image(&scene, WindowBackgroundAppearance::Opaque)
+                .expect("a rendered frame")
+        }
+    }
+
+    impl Drop for GpuiRenderer {
+        fn drop(&mut self) {
+            // SAFETY: the window was made by this harness on this thread.
+            unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd).ok() };
+        }
+    }
+
+    fn centre(image: &image::RgbaImage) -> [u8; 4] {
+        image.get_pixel(image.width() / 2, image.height() / 2).0
+    }
+
+    #[test]
+    fn gpui_draws_an_effect_as_a_painted_surface() {
+        let mut window = GpuiRenderer::new(64);
+        let effect = Effect::fragment(SOLID).unwrap();
+        let snapshot = effect
+            .surface()
+            .snapshot([64, 64], effect.frame().values(&[("u_colour", &[1., 0.5, 0., 1.])]))
+            .unwrap();
+        let source = snapshot.source(&window.context()).unwrap();
+        near(centre(&window.paint(source)), [255, 128, 0, 255]);
+    }
+
+    #[test]
+    fn gpui_keeps_a_persistent_pass_across_frames() {
+        const ADD: &str = "precision mediump float;
+uniform sampler2D u_last;
+varying vec2 v_uv;
+void main() { gl_FragColor = vec4(texture2D(u_last, v_uv).r + 0.25, 0.0, 0.0, 1.0); }";
+        let effect = Effect::new()
+            .pass(
+                "trail",
+                Pass::new(Program::fragment(ADD).unwrap())
+                    .input("u_last", Input::previous("trail"))
+                    .persistent()
+                    .clear(Some([0.; 4])),
+            )
+            .build()
+            .unwrap();
+        let surface = effect.surface();
+        let mut window = GpuiRenderer::new(64);
+        // Each frame adds a quarter to the last one: 0.25, then 0.5.
+        for want in [64, 128] {
+            let snapshot = surface.snapshot([64, 64], effect.frame()).unwrap();
+            let source = snapshot.source(&window.context()).unwrap();
+            near(centre(&window.paint(source)), [want, 0, 0, 255]);
+        }
+    }
+
     #[test]
     fn passes_read_earlier_passes_and_images_top_row_first() {
         // An image: red top row, blue bottom row; the second pass copies the first, which

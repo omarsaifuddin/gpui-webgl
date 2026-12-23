@@ -47,7 +47,8 @@ gpui_platform = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", r
 
 On macOS, GPUI compiles its own Metal shaders with Xcode's `metal` tool; without Xcode, turn on
 `gpui_platform`'s `runtime_shaders` feature. Windows needs the system's `d3dcompiler_47.dll`,
-which Windows 10 and 11 ship.
+which Windows 10 and 11 ship. The pinned GPUI uses an API that is unstable before Rust 1.100;
+the repository's `rust-toolchain.toml` selects 1.100.0 for builds and tests.
 
 ## The pieces
 
