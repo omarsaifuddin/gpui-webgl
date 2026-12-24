@@ -138,10 +138,12 @@ struct Pipeline {
     blocks: [Option<ID3D11Buffer>; 2],
     /// Blend states by mode, made as draws ask for them.
     blends: Vec<(Blend, Option<ID3D11BlendState>)>,
-    sampler: ID3D11SamplerState,
+    /// Slot lists for the shaders' samplers, all this pass's sampler state.
+    samplers: Vec<Option<ID3D11SamplerState>>,
     raster: ID3D11RasterizerState,
-    /// One buffer per stream (the first replaced per frame from the surface's own).
-    streams: Vec<(ID3D11Buffer, u32)>,
+    /// One buffer per stream (the first replaced per frame from the surface's own), as slot
+    /// lists so binding them doesn't clone the buffers.
+    streams: Vec<([Option<ID3D11Buffer>; 1], u32)>,
     indices: Option<(ID3D11Buffer, u32)>,
 }
 
@@ -155,7 +157,11 @@ struct Cache {
 struct Target {
     texture: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
+    /// `rtv` as a slot list, so binding it doesn't clone the view.
+    rtv_slot: [Option<ID3D11RenderTargetView>; 1],
     srv: ID3D11ShaderResourceView,
+    /// The checked view GPUI gets for this target, made once with it.
+    image: gpui::SurfaceTexture,
     size: [u32; 2],
     format: Format,
 }
@@ -166,10 +172,13 @@ struct State {
     frame: u64,
     /// Per pass: its target, or two for a persistent pass.
     targets: Vec<[Option<Target>; 2]>,
-    /// Per pass: a dynamic buffer for its replaced first stream.
-    dynamic: HashMap<usize, ID3D11Buffer>,
+    /// Per pass: a dynamic buffer for its replaced first stream, as a slot list.
+    dynamic: HashMap<usize, [Option<ID3D11Buffer>; 1]>,
     /// The last frame's output, for other surfaces that read it.
     output: Option<ID3D11ShaderResourceView>,
+    /// Per-pass bind scratch, reused across passes and frames.
+    resource_slots: Vec<Option<ID3D11ShaderResourceView>>,
+    bound_resources: Vec<Option<usize>>,
 }
 
 // SAFETY: D3D11 objects are free-threaded; they're only used on GPUI's render thread, under
@@ -249,19 +258,25 @@ fn build(device: &ID3D11Device, snapshot: &Snapshot) -> Result<Vec<Pipeline>> {
                 .pass
                 .streams
                 .iter()
-                .map(|s| Ok((immutable(device, &s.data, D3D11_BIND_VERTEX_BUFFER)?, 4 * s.widths.iter().sum::<usize>() as u32)))
+                .map(|s| {
+                    Ok((
+                        [Some(immutable(device, &s.data, D3D11_BIND_VERTEX_BUFFER)?)],
+                        4 * s.widths.iter().sum::<usize>() as u32,
+                    ))
+                })
                 .collect::<Result<Vec<_>>>()?;
             let indices = match &p.pass.indices {
                 Some(i) => Some((immutable(device, i, D3D11_BIND_INDEX_BUFFER)?, i.len() as u32)),
                 None => None,
             };
+            let sampler = sampler(device, p.pass.filter, p.pass.address)?;
             pipelines.push(Pipeline {
                 vs: vs.context("no vertex shader")?,
                 ps: ps.context("no pixel shader")?,
                 layout,
                 blocks: [block(&program.vertex)?, block(&program.fragment)?],
                 blends: Vec::new(),
-                sampler: sampler(device, p.pass.filter, p.pass.address)?,
+                samplers: vec![Some(sampler); p.reads.len()],
                 raster: raster(device)?,
                 streams,
                 indices,
@@ -376,7 +391,10 @@ unsafe fn target(device: &ID3D11Device, size: [u32; 2], format: Format) -> Resul
         let (mut rtv, mut srv) = (None, None);
         device.CreateRenderTargetView(&texture, None, Some(&mut rtv))?;
         device.CreateShaderResourceView(&texture, None, Some(&mut srv))?;
-        Ok(Target { texture, rtv: rtv.context("no target view")?, srv: srv.context("no resource view")?, size, format })
+        let srv = srv.context("no resource view")?;
+        let image = gpui::SurfaceTexture::new(srv.clone())?;
+        let rtv = rtv.context("no target view")?;
+        Ok(Target { texture, rtv_slot: [Some(rtv.clone())], image, size, format, rtv, srv })
     }
 }
 
@@ -472,17 +490,16 @@ fn draw(
             if data.draws.is_empty() {
                 continue;
             }
-            context.OMSetRenderTargets(Some(&[Some(out.rtv.clone())]), None);
+            context.OMSetRenderTargets(Some(&out.rtv_slot), None);
             context.RSSetState(&pipeline.raster);
-            context.VSSetConstantBuffers(0, Some(&[pipeline.blocks[0].clone()]));
-            context.PSSetConstantBuffers(1, Some(&[pipeline.blocks[1].clone()]));
+            context.VSSetConstantBuffers(0, Some(std::slice::from_ref(&pipeline.blocks[0])));
+            context.PSSetConstantBuffers(1, Some(std::slice::from_ref(&pipeline.blocks[1])));
             context.IASetInputLayout(pipeline.layout.as_ref());
             context.IASetPrimitiveTopology(match p.pass.topology {
                 Topology::TriangleStrip => D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
                 Topology::TriangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             });
-            for (slot, (buffer, stride)) in pipeline.streams.iter().enumerate() {
-                let mut buffer = buffer.clone();
+            for (slot, (stream_slot, stride)) in pipeline.streams.iter().enumerate() {
                 if slot == 0
                     && let Some(vertices) = &data.vertices
                 {
@@ -498,35 +515,77 @@ fn draw(
                             };
                             let mut made = None;
                             device.CreateBuffer(&desc, None, Some(&mut made))?;
-                            e.insert(made.context("no buffer")?)
+                            e.insert([Some(made.context("no buffer")?)])
                         }
                     };
-                    write(context, dynamic, vertices)?;
-                    buffer = dynamic.clone();
+                    write(context, dynamic[0].as_ref().context("no buffer")?, vertices)?;
+                    context.IASetVertexBuffers(slot as u32, 1, Some(dynamic.as_ptr()), Some(stride), Some(&0));
+                } else {
+                    context.IASetVertexBuffers(slot as u32, 1, Some(stream_slot.as_ptr()), Some(stride), Some(&0));
                 }
-                context.IASetVertexBuffers(slot as u32, 1, Some(&Some(buffer)), Some(stride), Some(&0));
             }
             context.VSSetShader(&pipeline.vs, None);
             context.PSSetShader(&pipeline.ps, None);
+            let n = p.reads.len();
+            // Samplers and the index buffer don't change between the pass's draws.
+            if !pipeline.samplers.is_empty() {
+                context.VSSetSamplers(0, Some(&pipeline.samplers));
+                context.PSSetSamplers(0, Some(&pipeline.samplers));
+            }
+            if let Some((buffer, _)) = &pipeline.indices {
+                context.IASetIndexBuffer(buffer, DXGI_FORMAT_R32_UINT, 0);
+            }
+            // Textures are t(2 + 2j), so the slots up to the last texture include gaps that
+            // stay unbound. Bind and unbind them in one call per stage, once per pass for the
+            // unbind, rather than one pair of calls per sampler and draw.
+            state.resource_slots.clear();
+            state.resource_slots.resize(2 * n, None);
+            state.bound_resources.clear();
+            let mut last_viewport: Option<[f32; 4]> = None;
+            let mut last_blend: Option<(Blend, u32)> = None;
+            let multi = data.draws.len() > 1;
+            let mut last_blocks: [Option<Vec<u32>>; 2] = [None, None];
             for d in &data.draws {
-                let [x, y, width, height] = d.rect(data.size);
-                context.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: width, Height: height, MinDepth: 0., MaxDepth: 1. }]));
-                let blend = match pipeline.blends.iter().find(|(b, _)| *b == d.blend) {
-                    Some((_, state)) => state.clone(),
-                    None => {
-                        let made = blend_state(device, d.blend)?;
-                        pipeline.blends.push((d.blend, made.clone()));
-                        made
-                    }
-                };
-                context.OMSetBlendState(blend.as_ref(), Some(&[d.constant; 4]), 0xffff_ffff);
+                let viewport = d.rect(data.size);
+                if last_viewport != Some(viewport) {
+                    let [x, y, width, height] = viewport;
+                    context.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: width, Height: height, MinDepth: 0., MaxDepth: 1. }]));
+                    last_viewport = Some(viewport);
+                }
+                let key = (d.blend, if d.blend == Blend::Constant { d.constant.to_bits() } else { 0 });
+                if last_blend != Some(key) {
+                    let blend = match pipeline.blends.iter().find(|(b, _)| *b == d.blend) {
+                        Some((_, state)) => state.clone(),
+                        None => {
+                            let made = blend_state(device, d.blend)?;
+                            pipeline.blends.push((d.blend, made.clone()));
+                            made
+                        }
+                    };
+                    context.OMSetBlendState(blend.as_ref(), Some(&[d.constant; 4]), 0xffff_ffff);
+                    last_blend = Some(key);
+                }
                 for (stage, block) in pipeline.blocks.iter().enumerate() {
                     if let Some(buffer) = block {
-                        write(context, buffer, &d.blocks[stage])?;
+                        // Draws of one pass often share their uniforms; a multi-draw pass
+                        // only re-uploads a stage's block when it changes.
+                        let changed = !multi || last_blocks[stage].as_deref() != Some(d.blocks[stage].as_slice());
+                        if changed {
+                            write(context, buffer, &d.blocks[stage])?;
+                            if multi {
+                                match &mut last_blocks[stage] {
+                                    Some(last) => {
+                                        last.clear();
+                                        last.extend_from_slice(&d.blocks[stage]);
+                                    }
+                                    None => last_blocks[stage] = Some(d.blocks[stage].clone()),
+                                }
+                            }
+                        }
                     }
                 }
-                let mut views = Vec::new();
-                for (read, image) in p.reads.iter().zip(&d.images) {
+                state.resource_slots.fill(None);
+                for (j, (read, image)) in p.reads.iter().zip(&d.images).enumerate() {
                     let view = match (image, read) {
                         (Some(image), _) => image_view(device, &mut cache.images, image)?,
                         (None, Read::Pass(k)) => {
@@ -537,39 +596,48 @@ fn draw(
                         (None, Read::Previous(k)) => state.targets[*k][previous(frame)].as_ref().map(|t| t.srv.clone()),
                         (None, Read::Image(_)) => None,
                     };
-                    views.push(view);
+                    state.resource_slots[2 * j] = view;
                 }
-                // Either stage may read texture j (t(2 + 2j), s(j)).
-                for (j, view) in views.iter().enumerate() {
-                    context.VSSetShaderResources(2 + 2 * j as u32, Some(std::slice::from_ref(view)));
-                    context.PSSetShaderResources(2 + 2 * j as u32, Some(std::slice::from_ref(view)));
-                    context.VSSetSamplers(j as u32, Some(&[Some(pipeline.sampler.clone())]));
-                    context.PSSetSamplers(j as u32, Some(&[Some(pipeline.sampler.clone())]));
+                let changed = state.bound_resources.len() != n
+                    || state
+                        .resource_slots
+                        .iter()
+                        .step_by(2)
+                        .zip(&state.bound_resources)
+                        .any(|(now, was)| now.as_ref().map(|view| view.as_raw() as usize) != *was);
+                if changed {
+                    context.VSSetShaderResources(2, Some(&state.resource_slots));
+                    context.PSSetShaderResources(2, Some(&state.resource_slots));
+                    state.bound_resources.clear();
+                    state.bound_resources.extend(
+                        state
+                            .resource_slots
+                            .iter()
+                            .step_by(2)
+                            .map(|view| view.as_ref().map(|view| view.as_raw() as usize)),
+                    );
                 }
                 match &pipeline.indices {
-                    Some((buffer, count)) => {
-                        context.IASetIndexBuffer(buffer, DXGI_FORMAT_R32_UINT, 0);
-                        context.DrawIndexedInstanced(*count, data.instances as u32, 0, 0, 0);
-                    }
+                    Some((_, count)) => context.DrawIndexedInstanced(*count, data.instances as u32, 0, 0, 0),
                     None => context.DrawInstanced(p.vertices as u32, data.instances as u32, 0, 0),
                 }
-                for j in 0..views.len() {
-                    context.VSSetShaderResources(2 + 2 * j as u32, Some(&[None]));
-                    context.PSSetShaderResources(2 + 2 * j as u32, Some(&[None]));
-                }
+            }
+            if n > 0 {
+                state.resource_slots.fill(None);
+                context.VSSetShaderResources(2, Some(&state.resource_slots));
+                context.PSSetShaderResources(2, Some(&state.resource_slots));
             }
             context.OMSetRenderTargets(None, None);
         }
     }
     let last = effect.passes.len() - 1;
-    let output = state.targets[last][written(effect.passes[last].pass.persistent, frame)]
+    let target = state.targets[last][written(effect.passes[last].pass.persistent, frame)]
         .as_ref()
-        .context("no output")?
-        .srv
-        .clone();
+        .context("no output")?;
+    let output = target.image.clone();
+    state.output = Some(target.srv.clone());
     state.frame += 1;
-    state.output = Some(output.clone());
-    gpui::SurfaceTexture::new(output)
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -955,6 +1023,44 @@ void main() { gl_FragColor = vec4(v_height, 0.0, 0.0, 1.0); }";
         near(none[0], [0; 4]);
     }
 
+    #[test]
+    fn two_samplers_and_shared_draw_state_draw_twice() {
+        // Two samplers (s0, s1 and t2, t4), one uniform block and one pair of images shared
+        // by two draws with different viewports: the bindings are batched and reused.
+        const MIX: &str = "precision mediump float;
+uniform sampler2D a;
+uniform sampler2D b;
+uniform float u_mix;
+varying vec2 v_uv;
+void main() { gl_FragColor = mix(texture2D(a, v_uv), texture2D(b, v_uv), u_mix); }";
+        let effect = Effect::new()
+            .pass(
+                "mix",
+                Pass::new(Program::fragment(MIX).unwrap())
+                    .input("a", Input::image("a"))
+                    .input("b", Input::image("b"))
+                    .filter(Filter::Nearest),
+            )
+            .build()
+            .unwrap();
+        let red = Image::rgba(Arc::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))), 1);
+        let blue = Image::rgba(Arc::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 255, 255]))), 2);
+        let draws = [
+            crate::Draw::new().viewport([0., 0., 2., 2.]),
+            crate::Draw::new().viewport([2., 0., 2., 2.]),
+        ];
+        let frame = effect
+            .frame()
+            .image("a", red)
+            .image("b", blue)
+            .values(&[("u_mix", &[0.25])])
+            .draws("mix", draws)
+            .unwrap();
+        let (_, texels) = run(&effect, &effect.surface(), [4, 2], frame);
+        near(texels[0], [191, 0, 64, 255]);
+        near(texels[3], [191, 0, 64, 255]);
+    }
+
     const COPY: &str = "precision mediump float;
 uniform sampler2D u_src;
 varying vec2 v_uv;
@@ -984,4 +1090,5 @@ void main() { gl_FragColor = texture2D(u_src, v_uv); }";
         run_on(&device, &context, &copy, &c, [2, 2], copy.frame().image("src", Image::surface(&a)));
         assert_eq!(uploads(), 0, "the upload goes with its texels");
     }
+
 }
