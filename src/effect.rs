@@ -503,6 +503,11 @@ pub enum ImageData {
     /// Another surface's output as its last drawn frame left it, on the same device: paint
     /// that surface first in the frame to read this frame's.
     Surface(Surface),
+    /// Windows: a view of the application's own 2D D3D11 texture, sampled in place on the
+    /// window's device. Nothing is uploaded, and every paint reads the texture's current
+    /// contents.
+    #[cfg(target_os = "windows")]
+    D3D11(gpui::SurfaceTexture),
 }
 
 impl Image {
@@ -526,6 +531,17 @@ impl Image {
         Self { data: ImageData::Surface(surface.clone()), stamp: 0, flip_y: false }
     }
 
+    /// Windows: an application D3D11 texture view (see [`ImageData::D3D11`]), sampled in
+    /// place with no upload. The view must be of a 2D texture made on the window's device;
+    /// [`gpui::SurfaceTexture`] checks that once. `stamp` and [`Image::flip_y`] are for
+    /// uploaded texels and don't affect it.
+    #[cfg(target_os = "windows")]
+    pub fn d3d11(texture: gpui::SurfaceTexture) -> Result<Self> {
+        let image = Self { data: ImageData::D3D11(texture), stamp: 0, flip_y: false };
+        image.check()?;
+        Ok(image)
+    }
+
     /// Uploaded bottom row first.
     pub fn flip_y(mut self) -> Self {
         self.flip_y = true;
@@ -538,6 +554,8 @@ impl Image {
             ImageData::Rgba8 { pixels, .. } => pixels.dimensions(),
             ImageData::Float { width, height, .. } => (*width, *height),
             ImageData::Surface(_) => (0, 0),
+            #[cfg(target_os = "windows")]
+            ImageData::D3D11(texture) => texture.size().unwrap_or((0, 0)),
         }
     }
 
@@ -546,6 +564,10 @@ impl Image {
         if let ImageData::Float { width, height, channels, values } = &self.data {
             ensure!(matches!(channels, 1 | 4), "float images have 1 or 4 channels");
             ensure!(values.len() == (width * height * channels) as usize, "float image of the wrong length");
+        }
+        #[cfg(target_os = "windows")]
+        if let ImageData::D3D11(texture) = &self.data {
+            ensure!(texture.size().is_some(), "an unusable D3D11 texture view");
         }
         ensure!(!matches!(&self.data, ImageData::Rgba8 { pixels, .. } if pixels.width() == 0 || pixels.height() == 0), "an empty image");
         Ok(())
@@ -560,6 +582,8 @@ impl Image {
                 (Cow::Owned(bytes), width * channels * 2)
             }
             ImageData::Surface(_) => (Cow::Borrowed(&[][..]), 0),
+            #[cfg(target_os = "windows")]
+            ImageData::D3D11(_) => (Cow::Borrowed(&[][..]), 0),
         };
         if !self.flip_y || pitch == 0 {
             return (bytes, pitch);
@@ -574,6 +598,8 @@ impl Image {
             ImageData::Rgba8 { pixels, .. } => Some((Arc::as_ptr(pixels) as usize, Pin::Rgba(Arc::downgrade(pixels)))),
             ImageData::Float { values, .. } => Some((Arc::as_ptr(values) as usize, Pin::Float(Arc::downgrade(values)))),
             ImageData::Surface(_) => None,
+            #[cfg(target_os = "windows")]
+            ImageData::D3D11(_) => None,
         }
     }
 }
