@@ -29,7 +29,9 @@ gpui_webgl::effect_canvas(surface.clone(), move |effect, window| {
 ```
 
 `cargo run --example plasma` and `cargo run --example trails` show a single pass and a
-four-pass effect (instanced particles, feedback trails, a half-size glow, a composite).
+four-pass effect (instanced particles, feedback trails, a half-size glow, a composite). On
+Windows, `cargo run --example application_texture` has a WebGL shader read an
+application-owned Direct3D 11 texture.
 
 ## Requirements
 
@@ -78,7 +80,8 @@ the repository's `rust-toolchain.toml` selects 1.100.0 for builds and tests.
 - **[`Image`]**: 8-bit or float texels, uploaded once for every surface of the effect while
   they live (an image is known by its `Arc`) and again when its stamp changes; `flip_y()`
   uploads it bottom row first, as WebGL's `UNPACK_FLIP_Y_WEBGL`; `Image::surface` reads
-  another surface's last output on the same device.
+  another surface's last output on the same device. On Windows, `Image::d3d11` samples an
+  application `gpui::SurfaceTexture` in place on the window's device, with no upload.
 - **[`Shader`]**: the original single-program API (a program, optionally additive, with an
   optional second fragment pass), kept as a one- or two-pass effect.
 

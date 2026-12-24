@@ -328,6 +328,8 @@ fn image_view(device: &wgpu::Device, queue: &wgpu::Queue, images: &mut Uploads<w
                 .filter(|s| s.device.as_ref() == Some(device))
                 .and_then(|s| s.output.clone()))
         }
+        #[cfg(target_os = "windows")]
+        ImageData::D3D11(_) => anyhow::bail!("a D3D11 texture can't be sampled by the wgpu backend"),
         _ => images.get(image, |image| Ok(upload(device, queue, image))).map(Some),
     }
 }

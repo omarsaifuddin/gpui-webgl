@@ -430,6 +430,11 @@ fn image_view(device: &ID3D11Device, images: &mut Uploads<ID3D11ShaderResourceVi
             let map = surface.state.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
             Ok(map.get(NAME).and_then(|s| s.downcast_ref::<State>()).filter(|s| s.device == id).and_then(|s| s.output.clone()))
         }
+        // The application's own texture: bound directly, with no upload.
+        ImageData::D3D11(texture) => {
+            texture.check(device).map_err(|why| anyhow::anyhow!("a D3D11 image {why}"))?;
+            Ok(Some(texture.view().clone()))
+        }
         // SAFETY: uploads on `device`.
         _ => images.get(image, |image| unsafe { upload_image(device, image) }).map(Some),
     }
@@ -760,6 +765,62 @@ void main() { gl_FragColor = u_colour; }";
         image.get_pixel(image.width() / 2, image.height() / 2).0
     }
 
+    /// An application texture of `width` x `height` RGBA8 texels, top row first, and its view.
+    fn d3d11_image(device: &ID3D11Device, width: u32, texels: &[[u8; 4]]) -> gpui::SurfaceTexture {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: texels.len() as u32 / width,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let init = D3D11_SUBRESOURCE_DATA { pSysMem: texels.as_ptr().cast(), SysMemPitch: width * 4, SysMemSlicePitch: 0 };
+        // SAFETY: the texels outlive the call; immutable textures copy them.
+        unsafe {
+            let mut texture = None;
+            device.CreateTexture2D(&desc, Some(&init), Some(&mut texture)).unwrap();
+            let mut view = None;
+            device.CreateShaderResourceView(&texture.unwrap(), None, Some(&mut view)).unwrap();
+            gpui::SurfaceTexture::new(view.unwrap()).unwrap()
+        }
+    }
+
+    /// An application texture the application can rewrite, and its view: the first texels
+    /// are written now, and `UpdateSubresource` can write more later.
+    fn d3d11_mutable_image(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        width: u32,
+        texels: &[[u8; 4]],
+    ) -> (ID3D11Texture2D, gpui::SurfaceTexture) {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: texels.len() as u32 / width,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        // SAFETY: the texels for the initial write outlive the call; the texture is made on
+        // `device` and used on its context.
+        unsafe {
+            let mut texture = None;
+            device.CreateTexture2D(&desc, None, Some(&mut texture)).unwrap();
+            let texture = texture.unwrap();
+            context.UpdateSubresource(&texture, 0, None, texels.as_ptr().cast(), width * 4, 0);
+            let mut view = None;
+            device.CreateShaderResourceView(&texture, None, Some(&mut view)).unwrap();
+            (texture, gpui::SurfaceTexture::new(view.unwrap()).unwrap())
+        }
+    }
+
     #[test]
     fn gpui_draws_an_effect_as_a_painted_surface() {
         let mut window = GpuiRenderer::new(64);
@@ -796,6 +857,69 @@ void main() { gl_FragColor = vec4(texture2D(u_last, v_uv).r + 0.25, 0.0, 0.0, 1.
             let source = snapshot.source(&window.context()).unwrap();
             near(centre(&window.paint(source)), [want, 0, 0, 255]);
         }
+    }
+
+    #[test]
+    fn an_application_texture_is_sampled_in_place() {
+        let effect = Effect::new()
+            .pass("copy", Pass::new(Program::fragment(COPY).unwrap()).input("u_src", Input::image("picture")).filter(Filter::Nearest))
+            .build()
+            .unwrap();
+        let (device, context) = device();
+        let picture = d3d11_image(&device, 2, &[[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255], [255, 255, 255, 255]]);
+        let frame = effect.frame().image("picture", Image::d3d11(picture).unwrap());
+        let (w, texels) = run_on(&device, &context, &effect, &effect.surface(), [4, 4], frame);
+        near(texels[1], [255, 0, 0, 255]);
+        near(texels[2], [0, 0, 255, 255]);
+        near(texels[(2 * w + 1) as usize], [0, 255, 0, 255]);
+        near(texels[(2 * w + 2) as usize], [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn an_application_texture_from_another_device_is_an_error() {
+        let effect = Effect::new()
+            .pass("copy", Pass::new(Program::fragment(COPY).unwrap()).input("u_src", Input::image("picture")))
+            .build()
+            .unwrap();
+        let (owner, _) = device();
+        let (device, context) = device();
+        let picture = d3d11_image(&owner, 1, &[[255, 0, 0, 255]]);
+        let frame = effect.frame().image("picture", Image::d3d11(picture).unwrap());
+        let snapshot = effect.surface().snapshot([4, 4], frame).unwrap();
+        let error = Frame(snapshot).encode(&device, &context).unwrap_err();
+        assert!(format!("{error:#}").contains("another D3D11 device"), "{error:#}");
+    }
+
+    #[test]
+    fn gpui_composites_an_effect_reading_an_application_texture() {
+        let mut window = GpuiRenderer::new(64);
+        let effect = Effect::new()
+            .pass("copy", Pass::new(Program::fragment(COPY).unwrap()).input("u_src", Input::image("picture")).filter(Filter::Nearest))
+            .build()
+            .unwrap();
+        let picture = d3d11_image(&window.device, 1, &[[0, 255, 0, 255]]);
+        let frame = effect.frame().image("picture", Image::d3d11(picture).unwrap());
+        let snapshot = effect.surface().snapshot([64, 64], frame).unwrap();
+        let source = snapshot.source(&window.context()).unwrap();
+        near(centre(&window.paint(source)), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn an_application_texture_is_sampled_again_after_it_changes() {
+        let effect = Effect::new()
+            .pass("copy", Pass::new(Program::fragment(COPY).unwrap()).input("u_src", Input::image("picture")).filter(Filter::Nearest))
+            .build()
+            .unwrap();
+        let (device, context) = device();
+        let (texture, picture) = d3d11_mutable_image(&device, &context, 1, &[[255, 0, 0, 255]]);
+        let surface = effect.surface();
+        let frame = || effect.frame().image("picture", Image::d3d11(picture.clone()).unwrap());
+        near(run_on(&device, &context, &effect, &surface, [4, 4], frame()).1[0], [255, 0, 0, 255]);
+        // The same view and image; the application writes new texels between paints.
+        let blue: [[u8; 4]; 1] = [[0, 0, 255, 255]];
+        // SAFETY: writes one texel of `texture`, whose size matches, for the call.
+        unsafe { context.UpdateSubresource(&texture, 0, None, blue.as_ptr().cast(), 4, 0) };
+        near(run_on(&device, &context, &effect, &surface, [4, 4], frame()).1[0], [0, 0, 255, 255]);
     }
 
     #[test]

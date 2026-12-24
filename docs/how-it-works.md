@@ -113,3 +113,6 @@ start clear, so the first frame reads zeros.
 - A replayed frame runs its passes again, which advances a persistent pass's feedback.
 - Vertex textures are read at level 0; there's no mipmapping of targets.
 - Uniform blocks are std140, as naga lays them out; naga doesn't support `matCx2` there.
+- `Image::d3d11` (Windows only) samples an application texture on the window's D3D11 device
+  with no upload; the wgpu renderer can't sample it, and its `stamp` and `flip_y` don't
+  apply.
