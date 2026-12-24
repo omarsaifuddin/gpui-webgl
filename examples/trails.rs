@@ -7,7 +7,7 @@
 use std::{sync::Arc, time::Instant};
 
 use gpui::{App, AppContext as _, Context, IntoElement, Render, Styled as _, Window, WindowOptions, div, prelude::*};
-use gpui_webgl::{Blend, Effect, Format, Input, Pass, Program, Stream, Surface, effect_canvas};
+use gpui_webgl::{Blend, Effect, Format, FrameData, Input, Pass, Program, Stream, Surface, effect_canvas};
 
 const PARTICLES: usize = 400;
 
@@ -69,7 +69,7 @@ void main() {
     gl_FragColor = vec4(c / (1.0 + c), 1.0);
 }";
 
-fn effect() -> anyhow::Result<Arc<Effect>> {
+pub fn effect() -> anyhow::Result<Arc<Effect>> {
     let corners = Stream { widths: vec![2], data: vec![-1., -1., 1., -1., -1., 1., 1., 1.], per_instance: false };
     let seeds = Stream {
         widths: vec![3],
@@ -103,6 +103,11 @@ fn effect() -> anyhow::Result<Arc<Effect>> {
         .build()
 }
 
+/// The particles at `time` seconds, on a canvas of `size`.
+pub fn frame(effect: &Arc<Effect>, time: f32, [w, h]: [f32; 2]) -> FrameData {
+    effect.frame().values(&[("u_time", &[time]), ("u_size", &[w, h]), ("u_texel", &[2. / w, 2. / h])])
+}
+
 struct Trails {
     surface: Surface,
     start: Instant,
@@ -115,12 +120,7 @@ impl Render for Trails {
             effect_canvas(self.surface.clone(), move |effect, window| {
                 window.request_animation_frame();
                 let size = window.viewport_size();
-                let (w, h) = (f32::from(size.width), f32::from(size.height));
-                effect.frame().values(&[
-                    ("u_time", &[start.elapsed().as_secs_f32()]),
-                    ("u_size", &[w, h]),
-                    ("u_texel", &[2. / w, 2. / h]),
-                ])
+                frame(effect, start.elapsed().as_secs_f32(), [size.width.into(), size.height.into()])
             })
             .size_full(),
         )

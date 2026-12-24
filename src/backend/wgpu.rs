@@ -1,12 +1,20 @@
 //! wgpu: each pass's naga modules handed to wgpu as they are, pipelines made once per effect
-//! and device, targets and uniform buffers once per surface; a frame records into GPUI's own
-//! command encoder, before its window pass.
+//! and device, targets once per surface, or per effect where surfaces can share them, and
+//! uniform buffers and bind groups once per surface; a frame records into GPUI's own command
+//! encoder, before its window pass, unless the surface already shows it.
 
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use anyhow::{Context as _, Result};
 
-use super::{Uploads, previous, written};
+use super::{Canvas, Shared, Uploads};
 use crate::{Address, Blend, Filter, Format, Image, ImageData, Read, Snapshot, StageCode, Topology};
 
 pub(crate) const NAME: &str = "wgpu";
@@ -104,26 +112,47 @@ struct Cache {
     device: Option<wgpu::Device>,
     pipelines: Vec<Pipeline>,
     images: Uploads<wgpu::TextureView>,
+    targets: Shared<Target>,
+    /// Clear, for samplers with nothing to read yet.
+    empty: Option<wgpu::TextureView>,
 }
 
 struct Target {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    size: [u32; 2],
-    format: Format,
+    /// As GPUI takes it.
+    shown: gpui_renderer_wgpu::WgpuTexture,
+}
+
+/// What a pass's draws bind, kept for as long as they bind the same.
+#[derive(Default)]
+struct Bound {
+    /// Per stage: its uniform buffer, a block per draw, and the words in it.
+    blocks: [Option<(wgpu::Buffer, Vec<u32>)>; 2],
+    /// Per draw, newest first: bind groups and the views in them.
+    groups: Vec<Vec<(Vec<wgpu::TextureView>, wgpu::BindGroup)>>,
 }
 
 #[derive(Default)]
 struct State {
     device: Option<wgpu::Device>,
-    frame: u64,
-    targets: Vec<[Option<Target>; 2]>,
-    /// Per pass: its vertex and fragment uniform buffers, a block per draw.
-    blocks: Vec<[Option<wgpu::Buffer>; 2]>,
+    canvas: Canvas<Target>,
+    /// Per pass.
+    bound: Vec<Bound>,
     /// Per pass: a buffer for its replaced first stream.
     dynamic: HashMap<usize, wgpu::Buffer>,
-    /// The last frame's output, for other surfaces that read it.
-    output: Option<wgpu::TextureView>,
+    /// Set once the last frame's commands have run, by a callback that's dropped with them.
+    ran: Arc<AtomicBool>,
+}
+
+impl State {
+    /// Takes back the last frame if its commands were dropped before they ran, which GPUI does
+    /// when it can't record the rest of the window's frame.
+    fn settle(&mut self) {
+        if Arc::get_mut(&mut self.ran).is_some_and(|ran| !*ran.get_mut()) {
+            self.canvas.undo();
+        }
+    }
 }
 
 fn texture_format(format: Format) -> wgpu::TextureFormat {
@@ -147,11 +176,16 @@ fn blend_state(blend: Blend) -> Option<wgpu::BlendState> {
     })
 }
 
+/// The checks wgpu adds to a stage: all it has, but for loops the application says end.
+fn checks(code: &StageCode) -> wgpu::ShaderRuntimeChecks {
+    wgpu::ShaderRuntimeChecks { force_loop_bounding: !code.loops_end, ..wgpu::ShaderRuntimeChecks::checked() }
+}
+
 fn module(device: &wgpu::Device, code: &StageCode) -> wgpu::ShaderModule {
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("gpui-webgl"),
-        source: wgpu::ShaderSource::Naga(Cow::Owned(code.module.clone())),
-    })
+    let source = wgpu::ShaderSource::Naga(Cow::Owned(code.module.clone()));
+    // SAFETY: only the check on loops can be missing, and then `Program::assume_loops_end`'s
+    // caller has vouched for them.
+    unsafe { device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("gpui-webgl"), source }, checks(code)) }
 }
 
 fn build(device: &wgpu::Device, snapshot: &Snapshot) -> Result<Vec<Pipeline>> {
@@ -251,7 +285,8 @@ fn as_bytes<T: Copy>(data: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), std::mem::size_of_val(data)) }
 }
 
-fn target(device: &wgpu::Device, size: [u32; 2], format: Format) -> Target {
+/// A target; wgpu starts textures clear, so a persistent pass's first frame starts from nothing.
+fn target(device: &wgpu::Device, size: [u32; 2], format: Format) -> Result<Target> {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("gpui-webgl target"),
         size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
@@ -267,7 +302,8 @@ fn target(device: &wgpu::Device, size: [u32; 2], format: Format) -> Target {
         texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&Default::default());
-    Target { texture, view, size, format }
+    let shown = gpui_renderer_wgpu::WgpuTexture::new(device, &texture)?;
+    Ok(Target { texture, view, shown })
 }
 
 impl gpui_renderer_wgpu::WgpuSurfacePass for Frame {
@@ -275,14 +311,23 @@ impl gpui_renderer_wgpu::WgpuSurfacePass for Frame {
         let snapshot = &self.0;
         snapshot.with_cache(NAME, Cache::default, |cache| {
             if cache.device.as_ref() != Some(device) || cache.pipelines.is_empty() {
-                *cache = Cache { device: Some(device.clone()), pipelines: build(device, snapshot)?, images: Uploads::default() };
+                let empty = Some(target(device, [1, 1], Format::Rgba8)?.view);
+                *cache = Cache { device: Some(device.clone()), pipelines: build(device, snapshot)?, empty, ..Default::default() };
             }
             cache.images.prune();
             snapshot.with_state(NAME, State::default, |state| {
                 if state.device.as_ref() != Some(device) {
                     *state = State { device: Some(device.clone()), ..Default::default() };
                 }
-                draw(device, queue, encoder, snapshot, cache, state)
+                state.settle();
+                if let Some(now) = state.canvas.changed(snapshot) {
+                    draw(device, queue, encoder, snapshot, cache, state)?;
+                    state.ran = Arc::default();
+                    let ran = state.ran.clone();
+                    encoder.on_submitted_work_done(move || ran.store(true, Ordering::Relaxed));
+                    state.canvas.drew(snapshot, now);
+                }
+                Ok(state.canvas.output(snapshot.effect()).context("no output")?.shown.clone())
             })
         })
     }
@@ -321,12 +366,12 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, image: &Image) -> wgpu::Te
 fn image_view(device: &wgpu::Device, queue: &wgpu::Queue, images: &mut Uploads<wgpu::TextureView>, image: &Image) -> Result<Option<wgpu::TextureView>> {
     match &image.data {
         ImageData::Surface(surface) => {
-            let map = surface.state.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
-            Ok(map
-                .get(NAME)
-                .and_then(|s| s.downcast_ref::<State>())
-                .filter(|s| s.device.as_ref() == Some(device))
-                .and_then(|s| s.output.clone()))
+            let mut map = surface.state.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            let state = map.get_mut(NAME).and_then(|s| s.downcast_mut::<State>()).filter(|s| s.device.as_ref() == Some(device));
+            Ok(state.and_then(|s| {
+                s.settle();
+                s.canvas.output(&surface.effect).map(|t| t.view.clone())
+            }))
         }
         _ => images.get(image, |image| Ok(upload(device, queue, image))).map(Some),
     }
@@ -339,85 +384,82 @@ fn draw(
     snapshot: &Snapshot,
     cache: &mut Cache,
     state: &mut State,
-) -> Result<gpui_renderer_wgpu::WgpuTexture> {
+) -> Result<()> {
     let effect = snapshot.effect();
-    let frame = state.frame;
-    let n = effect.passes.len();
-    state.targets.resize_with(n, Default::default);
-    state.blocks.resize_with(n, Default::default);
+    // Before anything is drawn: a frame whose images can't be had leaves its targets alone.
+    let images = snapshot.images.iter().map(|image| image_view(device, queue, &mut cache.images, image)).collect::<Result<Vec<_>>>()?;
+    state.bound.resize_with(effect.passes.len(), Default::default);
     let align = device.limits().min_uniform_buffer_offset_alignment as u64;
     for (i, (p, pipeline)) in effect.passes.iter().zip(&mut cache.pipelines).enumerate() {
         let data = &snapshot.passes[i];
-        let w = written(p.pass.persistent, frame);
-        let fresh = state.targets[i][w].as_ref().is_some_and(|t| t.size == data.size && t.format == p.pass.format);
-        let mut new_target = false;
-        if !fresh {
-            state.targets[i][w] = Some(target(device, data.size, p.pass.format));
-            new_target = true;
+        let bound = &mut state.bound[i];
+        if !data.drawn {
+            *bound = Default::default();
+            continue;
         }
+        let out = state.canvas.target(effect, i, data.size, &mut cache.targets, || target(device, data.size, p.pass.format))?;
         let load = match p.pass.clear {
             Some([r, g, b, a]) => wgpu::LoadOp::Clear(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: a as f64 }),
             None => {
-                // A persistent pass draws over last frame's output, which the other target
-                // holds; a new target with nothing to copy starts clear.
-                let out = state.targets[i][w].as_ref().unwrap();
-                let last = state.targets[i][previous(frame)].as_ref().filter(|t| p.pass.persistent && t.size == out.size && t.format == out.format);
-                match last {
-                    Some(last) => {
-                        encoder.copy_texture_to_texture(
-                            last.texture.as_image_copy(),
-                            out.texture.as_image_copy(),
-                            wgpu::Extent3d { width: out.size[0], height: out.size[1], depth_or_array_layers: 1 },
-                        );
-                        wgpu::LoadOp::Load
-                    }
-                    None if new_target => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    None => wgpu::LoadOp::Load,
+                if let Some(last) = state.canvas.before(effect, i, data.size) {
+                    encoder.copy_texture_to_texture(last.texture.as_image_copy(), out.texture.as_image_copy(), out.texture.size());
                 }
+                wgpu::LoadOp::Load
             }
         };
         let program = &p.pass.program;
         // Each draw's blocks, `align` apart in one buffer per stage.
         let mut sizes = [0u64; 2];
         for (stage, code) in [&program.vertex, &program.fragment].into_iter().enumerate() {
-            if code.block_size == 0 {
+            if code.block_size == 0 || data.draws.is_empty() {
                 continue;
             }
             let size = (code.block_size as u64).next_multiple_of(16);
             sizes[stage] = size;
-            let step = size.next_multiple_of(align);
-            let wanted = step * data.draws.len().max(1) as u64;
-            let slot = &mut state.blocks[i][stage];
-            if slot.as_ref().is_none_or(|b| b.size() < wanted) {
-                *slot = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            let step = size.next_multiple_of(align) as usize / 4;
+            let mut words = vec![0; step * data.draws.len()];
+            for (words, d) in words.chunks_exact_mut(step).zip(&data.draws) {
+                words[..d.blocks[stage].len()].copy_from_slice(&d.blocks[stage]);
+            }
+            let wanted = as_bytes(&words).len() as u64;
+            let slot = &mut bound.blocks[stage];
+            if slot.as_ref().is_none_or(|(buffer, _)| buffer.size() < wanted) {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("gpui-webgl uniforms"),
                     size: wanted,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                }));
+                });
+                *slot = Some((buffer, Vec::new()));
+                bound.groups.clear();
             }
-            let buffer = slot.as_ref().unwrap();
-            for (k, d) in data.draws.iter().enumerate() {
-                queue.write_buffer(buffer, k as u64 * step, as_bytes(&d.blocks[stage]));
+            let (buffer, held) = slot.as_mut().unwrap();
+            if *held != words {
+                queue.write_buffer(buffer, 0, as_bytes(&words));
+                *held = words;
             }
         }
+        // Reading a pass with two targets goes back and forth between two groups.
+        let kept = 1 + usize::from(p.reads.iter().any(|r| matches!(r, Read::Pass(k) | Read::Previous(k) if effect.passes[*k].doubled)));
+        bound.groups.resize_with(data.draws.len(), Vec::new);
         let mut groups = Vec::with_capacity(data.draws.len());
         for (k, d) in data.draws.iter().enumerate() {
             pipeline.variant(device, p, d.blend);
             let mut views = Vec::new();
             for (read, image) in p.reads.iter().zip(&d.images) {
-                let view = match (image, read) {
-                    (Some(image), _) => image_view(device, queue, &mut cache.images, image)?,
-                    (None, Read::Pass(k)) => state.targets[*k][written(effect.passes[*k].pass.persistent, frame)].as_ref().map(|t| t.view.clone()),
-                    (None, Read::Previous(k)) => state.targets[*k][previous(frame)].as_ref().map(|t| t.view.clone()),
-                    (None, Read::Image(_)) => None,
+                let view = match image {
+                    Some(image) => images[*image].as_ref(),
+                    None => state.canvas.read(effect, read).map(|t| &t.view),
                 };
-                // Nothing to read yet (a persistent pass's first frame): a clear texture.
-                views.push(view.unwrap_or_else(|| target(device, [1, 1], Format::Rgba8).view));
+                views.push(view.or(cache.empty.as_ref()).context("no empty texture")?.clone());
+            }
+            if let Some((_, group)) = bound.groups[k].iter().find(|(of, _)| *of == views) {
+                groups.push(group.clone());
+                continue;
             }
             let mut entries: Vec<wgpu::BindGroupEntry> = Vec::new();
-            for (stage, buffer) in state.blocks[i].iter().enumerate() {
-                if let (Some(buffer), Some(size)) = (buffer, wgpu::BufferSize::new(sizes[stage])) {
+            for (stage, block) in bound.blocks.iter().enumerate() {
+                if let (Some((buffer, _)), Some(size)) = (block, wgpu::BufferSize::new(sizes[stage])) {
                     let offset = k as u64 * sizes[stage].next_multiple_of(align);
                     entries.push(wgpu::BindGroupEntry {
                         binding: stage as u32,
@@ -429,7 +471,10 @@ fn draw(
                 entries.push(wgpu::BindGroupEntry { binding: 2 + 2 * j as u32, resource: wgpu::BindingResource::TextureView(view) });
                 entries.push(wgpu::BindGroupEntry { binding: 3 + 2 * j as u32, resource: wgpu::BindingResource::Sampler(&pipeline.sampler) });
             }
-            groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("gpui-webgl"), layout: &pipeline.layout, entries: &entries }));
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("gpui-webgl"), layout: &pipeline.layout, entries: &entries });
+            groups.push(group.clone());
+            bound.groups[k].insert(0, (views, group));
+            bound.groups[k].truncate(kept);
         }
         if let Some(vertices) = &data.vertices {
             let buffer = state.dynamic.entry(i).or_insert_with(|| {
@@ -442,7 +487,6 @@ fn draw(
             });
             queue.write_buffer(buffer, 0, as_bytes(vertices));
         }
-        let out = state.targets[i][w].as_ref().context("no target")?;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(&p.name),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -478,24 +522,105 @@ fn draw(
             }
         }
     }
-    let last = n - 1;
-    let output = state.targets[last][written(effect.passes[last].pass.persistent, frame)].as_ref().context("no output")?;
-    state.frame += 1;
-    state.output = Some(output.view.clone());
-    gpui_renderer_wgpu::WgpuTexture::new(device, &output.texture)
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::{Effect, Image, Input, Pass, Program, Stream};
+    use crate::{Effect, Image, Input, Pass, Program, Stream, Surface, backend::tests::{Gpu, SCRIBBLE, half_to_byte}};
     use gpui_renderer_wgpu::WgpuSurfacePass as _;
+    use std::{mem::ManuallyDrop, sync::{LazyLock, mpsc}, thread};
 
+    /// A device for the tests every backend runs.
+    pub(in crate::backend) struct Wgpu {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    }
+
+    impl Wgpu {
+        /// Records a frame with these surfaces in it.
+        fn record(&self, frames: &[Arc<Snapshot>]) -> wgpu::CommandEncoder {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            for f in frames {
+                Frame(f.clone()).encode(&self.device, &self.queue, &mut encoder).unwrap();
+            }
+            encoder
+        }
+    }
+
+    impl Gpu for Wgpu {
+        type Output = wgpu::Texture;
+        type Texture = wgpu::Texture;
+
+        fn new() -> Option<Self> {
+            let (device, queue) = device();
+            Some(Self { device, queue })
+        }
+
+        fn draw(&self, frames: &[Arc<Snapshot>]) -> Vec<wgpu::Texture> {
+            self.queue.submit([self.record(frames).finish()]);
+            frames.iter().map(|f| surface_output(&f.surface)).collect()
+        }
+
+        fn abandon(&self, frames: &[Arc<Snapshot>]) -> bool {
+            drop(self.record(frames));
+            true
+        }
+
+        fn read(&self, output: &wgpu::Texture) -> Vec<[u8; 4]> {
+            read(&self.device, &self.queue, output)
+        }
+
+        fn scribble(&self, output: &wgpu::Texture) {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let [r, g, b, a] = SCRIBBLE.map(|c| c as f64 / 255.);
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &output.create_view(&Default::default()),
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }), store: wgpu::StoreOp::Store },
+                    depth_slice: None,
+                })],
+                ..Default::default()
+            });
+            self.queue.submit([encoder.finish()]);
+        }
+
+        fn textures(&self, surface: &Surface) -> std::collections::HashSet<wgpu::Texture> {
+            let map = surface.state.lock().unwrap();
+            let state = map[NAME].downcast_ref::<State>().unwrap();
+            state.canvas.targets.iter().flatten().flatten().map(|(_, t)| t.texture.clone()).collect()
+        }
+    }
+
+    /// One device for every test that doesn't count what's on it.
     fn device() -> (wgpu::Device, wgpu::Queue) {
-        gpui::block_on(async {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-            let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await.expect("an adapter");
-            adapter.request_device(&wgpu::DeviceDescriptor::default()).await.expect("a device")
+        static SHARED: LazyLock<(wgpu::Device, wgpu::Queue)> = LazyLock::new(new_device);
+        SHARED.clone()
+    }
+
+    /// What `make` returns, from the one thread that looks for adapters. NVIDIA's Windows driver
+    /// can crash when two do at once, and lock up when one that has comes to an end: this one
+    /// doesn't. Nor does the one each instance has, so instances are never dropped.
+    fn on_the_device_thread<T: Send + 'static>(make: impl FnOnce() -> T + Send + 'static) -> T {
+        static JOBS: LazyLock<mpsc::Sender<Box<dyn FnOnce() + Send>>> = LazyLock::new(|| {
+            let (send, jobs) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            thread::spawn(move || jobs.into_iter().for_each(|job| job()));
+            send
+        });
+        let (send, made) = mpsc::channel();
+        JOBS.send(Box::new(move || send.send(make()).unwrap())).unwrap();
+        made.recv().unwrap()
+    }
+
+    fn new_device() -> (wgpu::Device, wgpu::Queue) {
+        static INSTANCE: LazyLock<wgpu::Instance> = LazyLock::new(|| wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()));
+        on_the_device_thread(|| {
+            gpui::block_on(async {
+                let adapter = INSTANCE.request_adapter(&wgpu::RequestAdapterOptions::default()).await.expect("an adapter");
+                adapter.request_device(&wgpu::DeviceDescriptor::default()).await.expect("a device")
+            })
         })
     }
 
@@ -504,8 +629,14 @@ mod tests {
         let snapshot = surface.snapshot(size, frame).unwrap();
         let mut encoder = device.create_command_encoder(&Default::default());
         Frame(snapshot).encode(device, queue, &mut encoder).unwrap();
-        // The surface's output is the last pass's target; read it from the surface state.
-        let (texture, half) = surface_output(surface);
+        queue.submit([encoder.finish()]);
+        read(device, queue, &surface_output(surface))
+    }
+
+    /// A target's texels, RGBA 0..255 (half floats converted).
+    fn read(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<[u8; 4]> {
+        let size = [texture.width(), texture.height()];
+        let half = texture.format() == wgpu::TextureFormat::Rgba16Float;
         let bytes_per_texel = if half { 8 } else { 4 };
         let row = (size[0] * bytes_per_texel).next_multiple_of(256);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -514,6 +645,7 @@ mod tests {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } },
@@ -528,10 +660,7 @@ mod tests {
             for x in 0..size[0] {
                 let at = (y * row + x * bytes_per_texel) as usize;
                 texels.push(if half {
-                    std::array::from_fn(|c| {
-                        let h = u16::from_le_bytes([mapped[at + 2 * c], mapped[at + 2 * c + 1]]);
-                        (half_to_f32(h).clamp(0., 1.) * 255.).round() as u8
-                    })
+                    std::array::from_fn(|c| half_to_byte(u16::from_le_bytes([mapped[at + 2 * c], mapped[at + 2 * c + 1]])))
                 } else {
                     std::array::from_fn(|c| mapped[at + c])
                 });
@@ -540,21 +669,167 @@ mod tests {
         texels
     }
 
-    fn surface_output(surface: &crate::Surface) -> (wgpu::Texture, bool) {
+    /// The surface's output, from its state: GPUI keeps the texture it's handed to itself.
+    fn surface_output(surface: &crate::Surface) -> wgpu::Texture {
         let map = surface.state.lock().unwrap();
-        let state = map.get(NAME).unwrap().downcast_ref::<State>().unwrap();
-        let effect = &surface.effect;
-        let last = effect.passes.len() - 1;
-        // The frame counter has moved past the frame just drawn.
-        let w = written(effect.passes[last].pass.persistent, state.frame - 1);
-        let t = state.targets[last][w].as_ref().unwrap();
-        (t.texture.clone(), t.format == Format::Rgba16Float)
+        map[NAME].downcast_ref::<State>().unwrap().canvas.output(&surface.effect).unwrap().texture.clone()
     }
 
-    fn half_to_f32(h: u16) -> f32 {
-        let (sign, exp, frac) = ((h >> 15) as u32, ((h >> 10) & 31) as i32, (h & 1023) as f32);
-        let v = if exp == 0 { frac / 1024. * 2f32.powi(-14) } else { (1. + frac / 1024.) * 2f32.powi(exp - 15) };
-        if sign == 1 { -v } else { v }
+    /// How many buffers, textures, texture views and bind groups are on `device`.
+    fn held(device: &wgpu::Device) -> [isize; 4] {
+        let hal = device.get_internal_counters().hal;
+        [hal.buffers.read(), hal.textures.read(), hal.texture_views.read(), hal.bind_groups.read()]
+    }
+
+    /// Records and submits `frame`, waits for it, and returns what recording it made.
+    fn made_by(device: &wgpu::Device, queue: &wgpu::Queue, frame: &Arc<Snapshot>) -> [isize; 4] {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        // Nothing the surface lets go of for this frame may go before it's counted.
+        let kept = frame.surface.state.lock().unwrap().get(NAME).and_then(|s| s.downcast_ref::<State>()).map(|state| {
+            let groups: Vec<_> = state.bound.iter().flat_map(|b| b.groups.iter().flatten().map(|(_, group)| group.clone())).collect();
+            (groups, state.canvas.targets.clone())
+        });
+        let before = held(device);
+        let shown = Frame(frame.clone()).encode(device, queue, &mut encoder).unwrap();
+        let after = held(device);
+        drop((kept, shown));
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        std::array::from_fn(|i| after[i] - before[i])
+    }
+
+    #[test]
+    fn plasma_and_trails_only_upload_what_changed_once_they_run() {
+        use crate::backend::tests::{SIZE, plasma_canvas, plasma_frame, trails_canvas, trails_frame};
+        type Paint = fn(&Surface, [u32; 2], f32) -> Arc<Snapshot>;
+        for (surface, paint) in [(plasma_canvas(), plasma_frame as Paint), (trails_canvas(), trails_frame as Paint)] {
+            // Its own device, as others' tests would count.
+            let (device, queue) = new_device();
+            for step in 0..4 {
+                made_by(&device, &queue, &paint(&surface, SIZE, step as f32));
+            }
+            let settled = held(&device);
+            for step in 4..8 {
+                // The time is in one pass's uniforms: one buffer takes them to the GPU.
+                assert_eq!(made_by(&device, &queue, &paint(&surface, SIZE, step as f32)), [1, 0, 0, 0]);
+            }
+            // Resized over and over, then back: it keeps what it needs at its size, no more.
+            for step in 0..40 {
+                made_by(&device, &queue, &paint(&surface, [SIZE[0] + step, SIZE[1]], 8.));
+            }
+            for step in 0..4 {
+                made_by(&device, &queue, &paint(&surface, SIZE, step as f32));
+            }
+            assert_eq!(held(&device), settled);
+        }
+    }
+
+    #[test]
+    fn passes_left_out_let_go_of_what_they_bound() {
+        use crate::backend::tests::{covered_canvas, covered_frame};
+        let (device, queue) = new_device();
+        let surface = covered_canvas();
+        let cover = Arc::new(image::RgbaImage::new(1, 1));
+        let paint = |cover| {
+            for _ in 0..3 {
+                made_by(&device, &queue, &covered_frame(&surface, [255; 4], cover));
+            }
+        };
+        paint(Some(&cover));
+        let covered = held(&device);
+        paint(None);
+        assert_ne!(held(&device), covered);
+        paint(Some(&cover));
+        assert_eq!(held(&device), covered);
+    }
+
+    #[test]
+    fn only_loops_said_to_end_go_unchecked() {
+        let program = || {
+            Program::fragment(
+                "precision mediump float;
+void main() {
+    float sum = 0.0;
+    for (int i = 0; i < 9; i++) {
+        for (int j = 0; j < 9; j++) { sum += float(i * j) * 0.0005; }
+    }
+    gl_FragColor = vec4(sum, 0.0, 0.0, 1.0);
+}",
+            )
+            .unwrap()
+        };
+        // SAFETY: both loops count to nine.
+        let assumed = unsafe { program().assume_loops_end() };
+        let checked = wgpu::ShaderRuntimeChecks::checked();
+        // Everything else stays checked.
+        let unbounded = wgpu::ShaderRuntimeChecks { force_loop_bounding: false, ..checked };
+        for (program, want) in [(&program(), checked), (&assumed, unbounded)] {
+            for (code, _) in program.stages() {
+                assert_eq!(format!("{:?}", checks(code)), format!("{want:?}"));
+            }
+        }
+        let (device, queue) = device();
+        for program in [program(), assumed] {
+            let effect = Effect::new().pass("main", program).build().unwrap();
+            // (0 + 1 + … + 8) squared, times 0.0005.
+            near(run_on(&device, &queue, &effect.surface(), [2, 2], effect.frame())[0], [165, 0, 0, 255]);
+        }
+    }
+
+    /// GPUI's own wgpu renderer, drawing into an image. It may hold the last of its instance, so
+    /// it's kept.
+    fn gpui_renderer() -> ManuallyDrop<gpui_renderer_wgpu::WgpuHeadlessRenderer> {
+        ManuallyDrop::new(on_the_device_thread(|| gpui_renderer_wgpu::WgpuHeadlessRenderer::new().expect("GPUI's wgpu renderer")))
+    }
+
+    fn render(window: &mut gpui_renderer_wgpu::WgpuHeadlessRenderer, scene: &gpui::Scene) -> Result<image::RgbaImage> {
+        use gpui::{DevicePixels, PlatformHeadlessRenderer as _, size};
+        window.render_scene_to_image(scene, size(DevicePixels(64), DevicePixels(64)))
+    }
+
+    fn scene(frame: &Arc<Snapshot>) -> gpui::Scene {
+        let pass = Arc::new(Frame(frame.clone())) as Arc<dyn gpui_renderer_wgpu::WgpuSurfacePass>;
+        crate::backend::tests::scene(gpui_renderer_wgpu::surface(pass), 64)
+    }
+
+    #[test]
+    fn gpui_presents_plasma_and_trails_again() {
+        let mut window = gpui_renderer();
+        crate::backend::tests::a_window_presents_its_frames_again(|frame| render(&mut window, &scene(frame)).unwrap());
+    }
+
+    #[test]
+    fn frames_too_large_for_gpui_are_drawn_later() {
+        use crate::backend::tests::{assert_plasma, plasma_canvas, plasma_frame, trails_canvas, trails_frame};
+        let mut window = gpui_renderer();
+        // More quads than its instance data has room for: it records the surface, then gives
+        // up on the frame.
+        let quads = vec![gpui::Quad::default(); (256 << 20) / size_of::<gpui::Quad>() + 1];
+        let mut quads = Some(quads);
+        let mut fail = |window: &mut _, frame: &Arc<Snapshot>| {
+            let mut scene = scene(frame);
+            scene.quads = quads.take().unwrap();
+            assert!(render(window, &scene).is_err(), "the scene has to be too large");
+            quads = Some(scene.quads);
+        };
+        let frame = plasma_frame(&plasma_canvas(), [64, 64], 1.);
+        fail(&mut window, &frame);
+        let shown: Vec<[u8; 4]> = render(&mut window, &scene(&frame)).unwrap().pixels().map(|p| p.0).collect();
+        assert_plasma(&shown, [64, 64], 1.);
+
+        let [whole, broken] = [false, true].map(|breaks| {
+            let surface = trails_canvas();
+            let mut shown = image::RgbaImage::default();
+            for step in 0..4 {
+                let frame = trails_frame(&surface, [64, 64], step as f32 / 10.);
+                if breaks && step % 2 == 0 {
+                    fail(&mut window, &frame);
+                }
+                shown = render(&mut window, &scene(&frame)).unwrap();
+            }
+            shown
+        });
+        assert!(whole == broken, "a frame GPUI gave up on left its mark");
     }
 
     #[track_caller]

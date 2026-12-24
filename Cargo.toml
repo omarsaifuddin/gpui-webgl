@@ -39,6 +39,15 @@ gpui_platform = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", r
 # The renderer's headless path, to test the surface through GPUI's own frame.
 gpui_renderer_d3d11 = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2", features = ["test-support"] }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The same for Metal.
+gpui_platform = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2", features = ["test-support"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dev-dependencies]
+# The same for wgpu, and its counts of what a device holds, to test what a frame makes.
+gpui_renderer_wgpu = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2", features = ["test-support"] }
+wgpu = { version = "31", default-features = false, features = ["counters"] }
+
 [[example]]
 name = "plasma"
 

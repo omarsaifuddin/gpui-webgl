@@ -1,7 +1,9 @@
 //! Metal: each pass's stages written as Metal source once per program (device independent,
 //! so [`crate::Effect::prewarm`] does it early, and builds the pipelines on the system's
 //! default device in the background), pipelines made once per effect and device, targets
-//! once per surface; a frame encodes on GPUI's command buffer before its window pass.
+//! once per surface, or per effect and command queue where surfaces can share them; a frame
+//! encodes on GPUI's command buffer before its window pass, unless the surface already shows
+//! it.
 //!
 //! Indices follow the bindings: each stage's uniform block in buffer 0 (inline bytes),
 //! stream s in buffer s + 1, texture i and sampler i at index i.
@@ -17,12 +19,12 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use naga::back::msl;
-use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2::{Message as _, rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::*;
 
-use super::{Uploads, previous, written};
-use crate::{Address, Blend, Effect, Filter, Format, Image, ImageData, Program, Read, Snapshot, StageCode, Topology};
+use super::{Canvas, Shared, Uploads};
+use crate::{Address, Blend, Effect, Filter, Format, Image, ImageData, Program, Snapshot, StageCode, Topology};
 
 pub(crate) const NAME: &str = "metal";
 
@@ -58,7 +60,7 @@ pub(crate) fn prewarm_effect(effect: &Effect) {
     if let Some(cache) = entry.downcast_mut::<Cache>() {
         if cache.device != id || cache.pipelines.is_empty() {
             if let Ok(pipelines) = build(&device, effect) {
-                *cache = Cache { device: id, pipelines, images: Uploads::default() };
+                *cache = Cache { device: id, pipelines, ..Default::default() };
             }
         }
     }
@@ -86,7 +88,7 @@ fn write_source(code: &StageCode) -> Result<Source> {
         }
         resources.resources.insert(key, target);
     }
-    let mut options = msl::Options { lang_version: (2, 2), fake_missing_bindings: false, ..Default::default() };
+    let mut options = msl::Options { lang_version: (2, 2), fake_missing_bindings: false, force_loop_bounding: !code.loops_end, ..Default::default() };
     for e in &code.module.entry_points {
         options.per_entry_point_map.insert(e.name.clone(), resources.clone());
     }
@@ -155,12 +157,14 @@ struct Cache {
     device: u64,
     pipelines: Vec<Pipeline>,
     images: Uploads<Obj<dyn MTLTexture>>,
+    /// By command queue: each window has its own, and only work on one queue runs in order.
+    targets: HashMap<usize, Shared<Target>>,
 }
 
 struct Target {
     texture: Obj<dyn MTLTexture>,
-    size: [u32; 2],
-    format: Format,
+    /// The surface's frame it was made for.
+    made: u64,
 }
 
 /// A vertex buffer for a pass's replaced stream, reused once the GPU is done with it.
@@ -172,18 +176,38 @@ struct Pooled {
 #[derive(Default)]
 struct State {
     device: u64,
-    frame: u64,
-    targets: Vec<[Option<Target>; 2]>,
+    canvas: Canvas<Target>,
     /// Per pass: buffers for its replaced first stream.
     pool: HashMap<usize, Vec<Pooled>>,
-    /// The last frame's output, for other surfaces that read it.
-    output: Option<Obj<dyn MTLTexture>>,
+    /// The last frame's commands, until they're known to have run.
+    commands: Option<Obj<dyn MTLCommandBuffer>>,
+}
+
+impl State {
+    /// Takes back the last frame if its commands failed, or never ran: GPUI drops them when it
+    /// can't encode the rest of the window's frame. `commands` are those being encoded now.
+    fn settle(&mut self, commands: &ProtocolObject<dyn MTLCommandBuffer>) {
+        let Some(last) = &self.commands else { return };
+        let ran = match last.status() {
+            MTLCommandBufferStatus::Completed => true,
+            MTLCommandBufferStatus::Error => false,
+            MTLCommandBufferStatus::NotEnqueued if !std::ptr::eq(&**last, commands) => false,
+            // Still being encoded, or on its way.
+            _ => return,
+        };
+        self.commands = None;
+        if !ran {
+            self.canvas.undo();
+        }
+    }
 }
 
 // SAFETY: Metal objects are thread-safe to retain and release; they're encoded only on
 // GPUI's render thread, under the effect's and surface's locks.
 unsafe impl Send for Cache {}
 unsafe impl Send for State {}
+unsafe impl Send for Target {}
+unsafe impl Sync for Target {}
 
 fn pixel_format(format: Format) -> MTLPixelFormat {
     match format {
@@ -280,14 +304,20 @@ impl gpui::MetalSurface for Frame {
         let id = device.registryID();
         snapshot.with_cache(NAME, Cache::default, |cache| {
             if cache.device != id || cache.pipelines.is_empty() {
-                *cache = Cache { device: id, pipelines: build(device, snapshot.effect())?, images: Uploads::default() };
+                *cache = Cache { device: id, pipelines: build(device, snapshot.effect())?, ..Default::default() };
             }
             cache.images.prune();
             snapshot.with_state(NAME, State::default, |state| {
                 if state.device != id {
                     *state = State { device: id, ..Default::default() };
                 }
-                draw(device, commands, snapshot, cache, state)
+                state.settle(commands);
+                if let Some(now) = state.canvas.changed(snapshot) {
+                    draw(device, commands, snapshot, cache, state)?;
+                    state.commands = Some(commands.retain());
+                    state.canvas.drew(snapshot, now);
+                }
+                Ok(state.canvas.output(snapshot.effect()).context("no output")?.texture.clone())
             })
         })
     }
@@ -312,12 +342,21 @@ fn upload(device: &Device, image: &Image) -> Result<Obj<dyn MTLTexture>> {
 }
 
 /// `image`'s texture on `device`: its upload, or another surface's output.
-fn image_texture(device: &Device, images: &mut Uploads<Obj<dyn MTLTexture>>, image: &Image) -> Result<Option<Obj<dyn MTLTexture>>> {
+fn image_texture(
+    device: &Device,
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    images: &mut Uploads<Obj<dyn MTLTexture>>,
+    image: &Image,
+) -> Result<Option<Obj<dyn MTLTexture>>> {
     match &image.data {
         ImageData::Surface(surface) => {
             let id = device.registryID();
-            let map = surface.state.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
-            Ok(map.get(NAME).and_then(|s| s.downcast_ref::<State>()).filter(|s| s.device == id).and_then(|s| s.output.clone()))
+            let mut map = surface.state.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            let state = map.get_mut(NAME).and_then(|s| s.downcast_mut::<State>()).filter(|s| s.device == id);
+            Ok(state.and_then(|s| {
+                s.settle(commands);
+                s.canvas.output(&surface.effect).map(|t| t.texture.clone())
+            }))
         }
         _ => images.get(image, |image| upload(device, image)).map(Some),
     }
@@ -329,50 +368,41 @@ fn draw(
     snapshot: &Snapshot,
     cache: &mut Cache,
     state: &mut State,
-) -> Result<Obj<dyn MTLTexture>> {
+) -> Result<()> {
     let effect = snapshot.effect();
-    let frame = state.frame;
-    state.targets.resize_with(effect.passes.len(), Default::default);
+    // Before anything is drawn: a frame whose images can't be had leaves its targets alone.
+    let images = snapshot.images.iter().map(|image| image_texture(device, commands, &mut cache.images, image)).collect::<Result<Vec<_>>>()?;
+    let shared = cache.targets.entry(Retained::as_ptr(&commands.commandQueue()) as usize).or_default();
+    let frame = state.canvas.frame;
     for (i, (p, pipeline)) in effect.passes.iter().zip(&mut cache.pipelines).enumerate() {
         let data = &snapshot.passes[i];
-        let w = written(p.pass.persistent, frame);
-        let fresh = state.targets[i][w].as_ref().is_some_and(|t| t.size == data.size && t.format == p.pass.format);
-        let mut new_target = false;
-        if !fresh {
-            let t = texture(device, data.size, pixel_format(p.pass.format), MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead, MTLStorageMode::Private)?;
-            state.targets[i][w] = Some(Target { texture: t, size: data.size, format: p.pass.format });
-            new_target = true;
+        if !data.drawn {
+            continue;
         }
-        let load = match p.pass.clear {
-            Some(c) => Some(c),
-            None => {
-                // A persistent pass draws over last frame's output, which the other target
-                // holds; a new target with nothing to copy starts clear.
-                let out = state.targets[i][w].as_ref().unwrap();
-                let last = state.targets[i][previous(frame)].as_ref().filter(|t| p.pass.persistent && t.size == out.size && t.format == out.format);
-                match last {
-                    Some(last) => {
-                        let blit = commands.blitCommandEncoder().context("blit encoder")?;
-                        // SAFETY: same size and format, both private textures on this device.
-                        unsafe { blit.copyFromTexture_toTexture(&last.texture, &out.texture) };
-                        blit.endEncoding();
-                        None
-                    }
-                    None if new_target => Some([0.; 4]),
-                    None => None,
-                }
+        let out = state.canvas.target(effect, i, data.size, shared, || {
+            let usage = MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead;
+            Ok(Target { texture: texture(device, data.size, pixel_format(p.pass.format), usage, MTLStorageMode::Private)?, made: frame })
+        })?;
+        let load = match (p.pass.clear, state.canvas.before(effect, i, data.size)) {
+            (Some(colour), _) => Some(colour),
+            (None, Some(last)) => {
+                let blit = commands.blitCommandEncoder().context("blit encoder")?;
+                // SAFETY: same size and format, both private textures on this device.
+                unsafe { blit.copyFromTexture_toTexture(&last.texture, &out.texture) };
+                blit.endEncoding();
+                None
             }
+            // Metal doesn't clear new textures. One made for a frame that never ran is still new.
+            (None, None) => (out.made == frame).then_some([0.; 4]),
         };
         let mut draws = Vec::with_capacity(data.draws.len());
         for d in &data.draws {
             let state_for = pipeline.state(device, d.blend)?;
             let mut views = Vec::new();
             for (read, image) in p.reads.iter().zip(&d.images) {
-                views.push(match (image, read) {
-                    (Some(image), _) => image_texture(device, &mut cache.images, image)?,
-                    (None, Read::Pass(k)) => state.targets[*k][written(effect.passes[*k].pass.persistent, frame)].as_ref().map(|t| t.texture.clone()),
-                    (None, Read::Previous(k)) => state.targets[*k][previous(frame)].as_ref().map(|t| t.texture.clone()),
-                    (None, Read::Image(_)) => None,
+                views.push(match image {
+                    Some(image) => images[*image].clone(),
+                    None => state.canvas.read(effect, read).map(|t| t.texture.clone()),
                 });
             }
             draws.push((d, state_for, views));
@@ -381,7 +411,6 @@ fn draw(
             Some(v) => Some(pooled(device, commands, state.pool.entry(i).or_default(), v)?),
             None => None,
         };
-        let out = state.targets[i][w].as_ref().unwrap();
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: colour attachment zero always exists.
         let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
@@ -439,16 +468,12 @@ fn draw(
         }
         e.endEncoding();
     }
-    let last = effect.passes.len() - 1;
-    let output = state.targets[last][written(effect.passes[last].pass.persistent, frame)].as_ref().context("no output")?.texture.clone();
-    state.frame += 1;
-    state.output = Some(output.clone());
-    Ok(output)
+    Ok(())
 }
 
 /// A buffer holding `data` that no in-flight command buffer reads, from `pool` (made when all
 /// are in use); marked free again when `commands` completes.
-fn pooled(device: &Device, commands: &ProtocolObject<dyn MTLCommandBuffer>, pool: &mut Vec<Pooled>, data: &[f32]) -> Result<Obj<dyn MTLBuffer>> {
+fn pooled(device: &Device, commands: &ProtocolObject<dyn MTLCommandBuffer>, pool: &mut Vec<Pooled>, data: &[u32]) -> Result<Obj<dyn MTLBuffer>> {
     let bytes = std::mem::size_of_val(data);
     let free = pool.iter().position(|p| !p.in_flight.load(Ordering::Acquire) && p.buffer.length() >= bytes);
     let index = match free {
@@ -470,13 +495,121 @@ fn pooled(device: &Device, commands: &ProtocolObject<dyn MTLCommandBuffer>, pool
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::{Image, Input, Pass, Stream};
+    use crate::{Image, Input, Pass, Stream, Surface, backend::tests::{Gpu, SCRIBBLE, half_to_byte}};
     use gpui::MetalSurface as _;
+    use objc2::rc::autoreleasepool;
 
+    /// The system's device, for the tests every backend runs. Each frame has an autorelease
+    /// pool, as GPUI's have: a queue stops at 64 command buffers that haven't run, and dropped
+    /// ones would add up.
+    pub(in crate::backend) struct Metal {
+        device: Obj<dyn MTLDevice>,
+        queue: Obj<dyn MTLCommandQueue>,
+    }
+
+    impl Metal {
+        /// Records a frame with these surfaces in it.
+        fn record(&self, frames: &[Arc<Snapshot>]) -> (Obj<dyn MTLCommandBuffer>, Vec<Obj<dyn MTLTexture>>) {
+            let commands = self.queue.commandBuffer().unwrap();
+            let outputs = frames.iter().map(|f| Frame(f.clone()).encode(&self.device, &commands).unwrap()).collect();
+            (commands, outputs)
+        }
+    }
+
+    impl Gpu for Metal {
+        type Output = Obj<dyn MTLTexture>;
+        type Texture = usize;
+
+        fn new() -> Option<Self> {
+            let device = MTLCreateSystemDefaultDevice()?;
+            let queue = device.newCommandQueue()?;
+            Some(Self { device, queue })
+        }
+
+        fn draw(&self, frames: &[Arc<Snapshot>]) -> Vec<Self::Output> {
+            autoreleasepool(|_| {
+                let (commands, outputs) = self.record(frames);
+                commands.commit();
+                commands.waitUntilCompleted();
+                outputs
+            })
+        }
+
+        fn abandon(&self, frames: &[Arc<Snapshot>]) -> bool {
+            autoreleasepool(|_| drop(self.record(frames)));
+            true
+        }
+
+        fn read(&self, output: &Self::Output) -> Vec<[u8; 4]> {
+            autoreleasepool(|_| read(output, &self.device, &self.queue))
+        }
+
+        fn scribble(&self, output: &Self::Output) {
+            autoreleasepool(|_| {
+                let commands = self.queue.commandBuffer().unwrap();
+                let pass = MTLRenderPassDescriptor::new();
+                // SAFETY: colour attachment zero always exists.
+                let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+                let [red, green, blue, alpha] = SCRIBBLE.map(|c| c as f64 / 255.);
+                a.setTexture(Some(output));
+                a.setLoadAction(MTLLoadAction::Clear);
+                a.setClearColor(MTLClearColor { red, green, blue, alpha });
+                a.setStoreAction(MTLStoreAction::Store);
+                commands.renderCommandEncoderWithDescriptor(&pass).unwrap().endEncoding();
+                commands.commit();
+                commands.waitUntilCompleted();
+            });
+        }
+
+        fn textures(&self, surface: &Surface) -> std::collections::HashSet<usize> {
+            let map = surface.state.lock().unwrap();
+            let state = map[NAME].downcast_ref::<State>().unwrap();
+            state.canvas.targets.iter().flatten().flatten().map(|(_, t)| Retained::as_ptr(&t.texture) as *const () as usize).collect()
+        }
+    }
+
+    #[test]
+    fn gpui_presents_plasma_and_trails_again() {
+        use gpui::{DevicePixels, size};
+        let Ok(Some(mut window)) = gpui_platform::current_headless_renderer() else { return };
+        crate::backend::tests::a_window_presents_its_frames_again(|frame| {
+            let source = gpui::SurfaceSource::Metal(Arc::new(Frame(frame.clone())));
+            window.render_scene_to_image(&crate::backend::tests::scene(source, 64), size(DevicePixels(64), DevicePixels(64))).unwrap()
+        });
+    }
+
+    #[test]
+    fn only_loops_said_to_end_go_unchecked() {
+        let program = || {
+            Program::fragment(
+                "precision mediump float;
+uniform float u_times;
+void main() {
+    float sum = 0.0;
+    for (float i = 0.0; i < u_times; i += 1.0) { sum += 0.125; }
+    gl_FragColor = vec4(sum);
+}",
+            )
+            .unwrap()
+        };
+        // SAFETY: it's only drawn with a count of four.
+        let assumed = unsafe { program().assume_loops_end() };
+        let checked = |program: &Program| source(&program.fragment).unwrap().code.contains("loop_bound");
+        assert!(checked(&program()) && !checked(&assumed));
+        for program in [program(), assumed] {
+            let effect = Effect::new().pass("main", program).build().unwrap();
+            let Some(texels) = run(&effect.surface(), [2, 2], effect.frame().values(&[("u_times", &[4.])])) else { return };
+            near(texels[0], [128; 4]);
+        }
+    }
+
+    /// A target's texels, RGBA 0..255 (half floats converted).
     fn read(texture: &ProtocolObject<dyn MTLTexture>, device: &Device, queue: &ProtocolObject<dyn MTLCommandQueue>) -> Vec<[u8; 4]> {
         let (w, h) = (texture.width(), texture.height());
+        let half = texture.pixelFormat() == MTLPixelFormat::RGBA16Float;
+        let bytes_per_texel = if half { 8 } else { 4 };
         let shared = super::texture(device, [w as u32, h as u32], texture.pixelFormat(), MTLTextureUsage::ShaderRead, MTLStorageMode::Shared).unwrap();
         let commands = queue.commandBuffer().unwrap();
         let blit = commands.blitCommandEncoder().unwrap();
@@ -485,11 +618,12 @@ mod tests {
         blit.endEncoding();
         commands.commit();
         commands.waitUntilCompleted();
-        let mut bytes = vec![0u8; w * h * 4];
+        let mut bytes = vec![0u8; w * h * bytes_per_texel];
         let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } };
-        // SAFETY: `bytes` holds w * h RGBA8 texels.
-        unsafe { shared.getBytes_bytesPerRow_fromRegion_mipmapLevel(NonNull::from(bytes.as_mut_slice()).cast(), w * 4, region, 0) };
-        bytes.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()
+        // SAFETY: `bytes` holds w * h texels.
+        unsafe { shared.getBytes_bytesPerRow_fromRegion_mipmapLevel(NonNull::from(bytes.as_mut_slice()).cast(), w * bytes_per_texel, region, 0) };
+        let channel = |t: &[u8], c: usize| if half { half_to_byte(u16::from_le_bytes([t[2 * c], t[2 * c + 1]])) } else { t[c] };
+        bytes.chunks(bytes_per_texel).map(|t| std::array::from_fn(|c| channel(t, c))).collect()
     }
 
     fn run(surface: &crate::Surface, size: [u32; 2], frame: crate::FrameData) -> Option<Vec<[u8; 4]>> {

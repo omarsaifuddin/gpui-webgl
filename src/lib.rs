@@ -19,6 +19,10 @@
 
 use anyhow::{Context as _, Result, bail};
 
+// The backends' tests draw the examples, which name this crate as an application does.
+#[cfg(test)]
+extern crate self as gpui_webgl;
+
 /// A sampler the shader reads, and where its texture and sampler are bound.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sampler {

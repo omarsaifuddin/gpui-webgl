@@ -57,6 +57,8 @@ the repository's `rust-toolchain.toml` selects 1.100.0 for builds and tests.
   vertex inputs. `Program::glsl(vertex, fragment)` takes WebGL 1 shaders;
   `Program::fragment(source)` puts a fragment shader over a quad with `v_uv` from the top
   left; `Program::wgsl(source)` takes WGSL. Errors in GLSL name the line of your shader.
+  `assume_loops_end` (unsafe) leaves out the check naga adds to every loop, for shaders whose
+  loops you know to end.
 - **[`Effect`]**: named passes, each a program drawing into a target of its own. A pass reads
   textures from earlier passes (`Input::pass`), from a persistent pass's previous frame
   (`Input::previous`, for feedback), or from images you give each frame (`Input::image`,
@@ -67,8 +69,10 @@ the repository's `rust-toolchain.toml` selects 1.100.0 for builds and tests.
   instancing, indices and topology. The last pass is what's
   painted. Building an effect checks that it all fits: every sampler bound, inputs that exist,
   streams that match the vertex shader, uniforms shared by name that agree on their shape.
-- **[`Surface`]**: one canvas of an effect, with its own targets; any number of surfaces share
-  the effect's compiled pipelines. Paint each surface at most once a frame.
+- **[`Surface`]**: one canvas of an effect; any number of surfaces share the effect's compiled
+  pipelines, and the targets of passes no later frame reads. Paint each surface at most once a
+  frame. It draws only when its frame has changed: presenting the window again costs it
+  nothing, and feedback moves on once per frame you paint.
 - **[`FrameData`]** and **[`Snapshot`]**: a frame's uniforms (by name, or by a [`Slot`]
   resolved once), replaced vertex data, instance counts and images. Painting snapshots the
   frame (uniforms packed into each stage's block) so GPUI can replay it with the scene.
@@ -139,9 +143,11 @@ The Direct3D 11 and wgpu backends are tested on Windows by drawing on real devic
 reading the pixels back: multipass chains and images, separate targets per surface,
 additive instancing in half floats, indexed geometry, feedback across frames, replaced
 vertex data, float images read in vertex shaders, WGSL, draws with their own viewports,
-uniforms and blends, flipped and shared uploads, and surfaces reading each other. The Metal backend has the same
-tests; at the time of writing they've been compiled for macOS but not yet run on a Mac.
-`cargo test` runs whichever apply to the platform.
+uniforms and blends, flipped and shared uploads, and surfaces reading each other. The two
+examples are held to what their shaders say, worked out on the CPU, and random effects to a
+model, through frames presented again, painted again, resized, and dropped. The Metal backend
+has the same tests; at the time of writing they've been type-checked for macOS but not yet run
+on a Mac. `cargo test` runs whichever apply to the platform.
 
 GPUI's side (surfaces drawn like images, passes run in the renderer's own frame) is tested
 in the GPUI branch, on each renderer.

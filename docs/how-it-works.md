@@ -54,8 +54,9 @@ each sampler to a pass's target or an image.
    them (`Window::snapped_size`), so a texture maps one texel to one pixel at fractional
    scales too.
 2. It **snapshots** the frame: each pass's uniform blocks packed, its target size worked out,
-   replaced vertex data and images taken along. A snapshot is immutable, so GPUI can draw it
-   again when it replays the scene.
+   replaced vertex data and images taken along. A pass that nothing reads in this frame, say
+   because the draws that would have were given images instead, is left out. A snapshot is
+   immutable, so GPUI can draw it again when it replays the scene.
 3. It looks at `Window::gpu_context()` and wraps the snapshot in the matching GPUI surface
    source: a `MetalSurface` pass, a `D3D11Surface` pass, or a `WgpuSurfacePass`.
 4. `Window::paint_gpu_surface` records the surface in the scene at the current draw order,
@@ -63,11 +64,28 @@ each sampler to a pass's target or an image.
 5. When GPUI draws the frame, the renderer runs each surface's pass on its own device before
    its window pass (Metal: on GPUI's command buffer; Direct3D 11: on the immediate context
    in a clean device context state of its own; wgpu: recorded into GPUI's frame encoder).
-   The pass draws the effect's passes into the surface's targets and returns the last one.
+   The pass draws the effect's passes into their targets, unless the surface already shows
+   this frame, and returns the last one.
 6. The renderer composites that texture where it was painted, in order with everything else.
 
 GPUI keeps control of submission and presentation throughout: nothing is read back,
 uploaded again, or synchronised by hand.
+
+## Frames already drawn
+
+GPUI presents a window's whole scene when any of it changes, and runs every surface's pass
+each time. A surface remembers the frame it drew last, and draws only one that can come out
+different:
+
+- If no pass keeps anything from frame to frame, that's one with other sizes, uniforms,
+  vertices, draws or images. An image is the same if its texels and its stamp are; another
+  surface's output, if that surface hasn't drawn since.
+- If one does (see Feedback), each frame goes on from the last. Every frame you paint is
+  drawn, even one with the same values, and only the very same one, presented again, isn't.
+
+A frame that failed doesn't count, and nor does one GPUI dropped after the surface had drawn,
+which its wgpu and Metal renderers do when they can't record the rest of the window's frame:
+the surface goes back to the frame before it, and draws the next whatever it is.
 
 ## Caches
 
@@ -78,10 +96,17 @@ uploaded again, or synchronised by hand.
   every surface of the effect; rebuilt if the device changes.
 - **Per effect and device**, too: uploaded images, shared by every surface. An image is
   known by the address of its texels' `Arc` (a weak reference keeps that address from being
-  reused while the upload is cached) and whether it's flipped; it's uploaded again when its
-  stamp changes, and dropped once its texels are.
-- **Per surface and device**: render targets, uniform buffers (wgpu: one per stage, a block
-  per draw at the device's offset alignment), the last output (for `Image::surface`), and the
+  reused while the upload is cached), how it reads them (channel order, or size and channels)
+  and whether it's flipped; it's uploaded again when its stamp changes, and dropped once its
+  texels are.
+- **Per effect and device**, as well: the targets of passes that only the frame drawing them
+  reads. Surfaces draw one after another, each done with these before the next starts, so all
+  that draw at one size share them (on Metal, all in one window: only work on one command
+  queue runs in order). They go with the last surface using them.
+- **Per surface and device**: the other targets, which are the last pass's (for the screen and
+  `Image::surface`) and those of passes that keep what they draw; on wgpu, uniform buffers
+  (one per stage, a block per draw at the device's offset alignment, written only when a block
+  changes) and the bind groups over them, which hold on to the last frame's images; and the
   buffers replaced vertex data is written into: dynamic buffers written with discard on
   Direct3D 11, per-surface buffers on wgpu, and on Metal a pool whose buffers are reused once
   the command buffer that read them has completed.
@@ -90,10 +115,14 @@ uploaded again, or synchronised by hand.
 
 <!-- diagram: a persistent pass's two targets alternating -->
 
-A persistent pass has two targets. Frame *n* writes target *n* mod 2 and reads the other,
-which holds frame *n* − 1, through `Input::previous`. Unless the pass clears, the previous
+A persistent pass read through `Input::previous` has two targets. Frame *n* writes target
+*n* mod 2 and reads the other, which holds frame *n* − 1. Unless the pass clears, the previous
 frame is copied into the target first, so it draws over what it drew last time. Targets
-start clear, so the first frame reads zeros.
+start clear, so the first frame reads zeros. A persistent pass that nothing reads so needs
+only one target, and draws over what's there.
+
+Feedback moves on once for each frame you paint, however often GPUI presents it. To keep it
+moving, paint again: `window.request_animation_frame()` asks for the next frame.
 
 ## Bindings on each backend
 
@@ -110,6 +139,7 @@ start clear, so the first frame reads zeros.
   that surface earlier in the frame (GPUI runs surface passes in draw order, which follows
   paint order where they overlap) to read this frame's. A surface can't read its own; a
   persistent pass does that.
-- A replayed frame runs its passes again, which advances a persistent pass's feedback.
+- If GPUI drops the very frame in which a surface's output changes size (wgpu and Metal; see
+  Frames already drawn), surfaces reading that output see nothing until it's painted again.
 - Vertex textures are read at level 0; there's no mipmapping of targets.
 - Uniform blocks are std140, as naga lays them out; naga doesn't support `matCx2` there.

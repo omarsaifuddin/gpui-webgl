@@ -2,12 +2,12 @@
 //!
 //! `cargo run --example plasma`
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use gpui::{App, AppContext as _, Context, IntoElement, Render, Styled as _, Window, WindowOptions, div, prelude::*};
-use gpui_webgl::{Effect, Surface, effect_canvas};
+use gpui_webgl::{Effect, FrameData, Surface, effect_canvas};
 
-const PLASMA: &str = "precision mediump float;
+pub const PLASMA: &str = "precision mediump float;
 uniform float u_time;
 uniform vec2 u_size;
 varying vec2 v_uv;
@@ -18,6 +18,11 @@ void main() {
     vec3 colour = 0.5 + 0.5 * cos(vec3(0.0, 2.1, 4.2) + v * 1.2);
     gl_FragColor = vec4(colour, 1.0);
 }";
+
+/// The plasma at `time` seconds, on a canvas of `size`.
+pub fn frame(effect: &Arc<Effect>, time: f32, size: [f32; 2]) -> FrameData {
+    effect.frame().values(&[("u_time", &[time]), ("u_size", &size)])
+}
 
 struct Plasma {
     surface: Surface,
@@ -31,10 +36,7 @@ impl Render for Plasma {
             effect_canvas(self.surface.clone(), move |effect, window| {
                 window.request_animation_frame();
                 let size = window.viewport_size();
-                effect.frame().values(&[
-                    ("u_time", &[start.elapsed().as_secs_f32()]),
-                    ("u_size", &[f32::from(size.width), f32::from(size.height)]),
-                ])
+                frame(effect, start.elapsed().as_secs_f32(), [size.width.into(), size.height.into()])
             })
             .size_full(),
         )

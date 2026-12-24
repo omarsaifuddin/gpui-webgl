@@ -1,7 +1,8 @@
 //! Direct3D 11: each pass's stages compiled to HLSL bytecode once per program (device
 //! independent, so [`crate::Effect::prewarm`] can do it early), pipelines made once per
-//! effect and device, targets once per surface; a frame runs as a GPUI D3D11 surface pass, in
-//! the clean device context state GPUI gives passes.
+//! effect and device, targets once per surface, or per effect where surfaces can share them; a
+//! frame runs as a GPUI D3D11 surface pass, in the clean device context state GPUI gives
+//! passes, unless the surface already shows it.
 //!
 //! Registers follow the bindings: the vertex block in b0, the fragment block in b1, texture i
 //! in t(2 + 2i) and its sampler in s(i); vertex input location n is semantic `LOC` n.
@@ -18,8 +19,8 @@ use windows::Win32::Graphics::{
 };
 use windows::core::{Interface as _, PCSTR};
 
-use super::{Uploads, previous, written};
-use crate::{Address, Blend, Filter, Format, Image, ImageData, Program, Read, Snapshot, Stage, StageCode, Topology};
+use super::{Canvas, Shared, Uploads};
+use crate::{Address, Blend, Filter, Format, Image, ImageData, Program, Snapshot, Stage, StageCode, Topology};
 
 pub(crate) const NAME: &str = "d3d11";
 
@@ -47,16 +48,21 @@ fn bytecode(code: &StageCode, stage: Stage) -> Result<Arc<Vec<u8>>> {
 }
 
 fn compile_stage(code: &StageCode, stage: Stage) -> Result<Vec<u8>> {
-    let (hlsl, entry) = hlsl(&code.module, &code.info, &code.entry)?;
+    let (hlsl, entry) = write_hlsl(&code.module, &code.info, &code.entry, !code.loops_end)?;
     compile(&hlsl, &entry, if stage == Stage::Vertex { "vs_5_0" } else { "ps_5_0" })
 }
 
 /// HLSL for shader model 5.0 and the entry point's name in it. naga reads samplers from a
 /// Direct3D 12 sampler heap; each becomes a plain sampler in s0, s1, … in texture order.
 pub fn hlsl(module: &naga::Module, info: &naga::valid::ModuleInfo, entry: &str) -> Result<(String, String)> {
+    write_hlsl(module, info, entry, true)
+}
+
+fn write_hlsl(module: &naga::Module, info: &naga::valid::ModuleInfo, entry: &str, bound_loops: bool) -> Result<(String, String)> {
     let options = naga::back::hlsl::Options {
         shader_model: naga::back::hlsl::ShaderModel::V5_0,
         fake_missing_bindings: true,
+        force_loop_bounding: bound_loops,
         ..Default::default()
     };
     let mut out = String::new();
@@ -150,32 +156,29 @@ struct Cache {
     device: usize,
     pipelines: Vec<Pipeline>,
     images: Uploads<ID3D11ShaderResourceView>,
+    targets: Shared<Target>,
 }
 
 struct Target {
     texture: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
     srv: ID3D11ShaderResourceView,
-    size: [u32; 2],
-    format: Format,
 }
 
 #[derive(Default)]
 struct State {
     device: usize,
-    frame: u64,
-    /// Per pass: its target, or two for a persistent pass.
-    targets: Vec<[Option<Target>; 2]>,
+    canvas: Canvas<Target>,
     /// Per pass: a dynamic buffer for its replaced first stream.
     dynamic: HashMap<usize, ID3D11Buffer>,
-    /// The last frame's output, for other surfaces that read it.
-    output: Option<ID3D11ShaderResourceView>,
 }
 
 // SAFETY: D3D11 objects are free-threaded; they're only used on GPUI's render thread, under
-// the effect's and surface's locks.
+// the effect's and surface's locks, though a surface may let go of a shared target on another.
 unsafe impl Send for Cache {}
 unsafe impl Send for State {}
+unsafe impl Send for Target {}
+unsafe impl Sync for Target {}
 
 impl gpui::D3D11Surface for Frame {
     fn encode(&self, device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<gpui::SurfaceTexture> {
@@ -183,14 +186,19 @@ impl gpui::D3D11Surface for Frame {
         let id = device.as_raw() as usize;
         snapshot.with_cache(NAME, Cache::default, |cache| {
             if cache.device != id || cache.pipelines.is_empty() {
-                *cache = Cache { device: id, pipelines: build(device, snapshot)?, images: Uploads::default() };
+                *cache = Cache { device: id, pipelines: build(device, snapshot)?, ..Default::default() };
             }
             cache.images.prune();
             snapshot.with_state(NAME, State::default, |state| {
                 if state.device != id {
                     *state = State { device: id, ..Default::default() };
                 }
-                draw(device, context, snapshot, cache, state)
+                if let Some(now) = state.canvas.changed(snapshot) {
+                    draw(device, context, snapshot, cache, state)?;
+                    state.canvas.drew(snapshot, now);
+                }
+                let output = state.canvas.output(snapshot.effect()).context("no output")?;
+                gpui::SurfaceTexture::new(output.srv.clone())
             })
         })
     }
@@ -356,7 +364,8 @@ fn dxgi(format: Format) -> DXGI_FORMAT {
     }
 }
 
-unsafe fn target(device: &ID3D11Device, size: [u32; 2], format: Format) -> Result<Target> {
+/// A clear target, so a persistent pass's first frame starts from nothing.
+unsafe fn target(device: &ID3D11Device, context: &ID3D11DeviceContext, size: [u32; 2], format: Format) -> Result<Target> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: size[0],
         Height: size[1],
@@ -376,7 +385,9 @@ unsafe fn target(device: &ID3D11Device, size: [u32; 2], format: Format) -> Resul
         let (mut rtv, mut srv) = (None, None);
         device.CreateRenderTargetView(&texture, None, Some(&mut rtv))?;
         device.CreateShaderResourceView(&texture, None, Some(&mut srv))?;
-        Ok(Target { texture, rtv: rtv.context("no target view")?, srv: srv.context("no resource view")?, size, format })
+        let rtv = rtv.context("no target view")?;
+        context.ClearRenderTargetView(&rtv, &[0.; 4]);
+        Ok(Target { texture, rtv, srv: srv.context("no resource view")? })
     }
 }
 
@@ -428,7 +439,8 @@ fn image_view(device: &ID3D11Device, images: &mut Uploads<ID3D11ShaderResourceVi
         ImageData::Surface(surface) => {
             let id = device.as_raw() as usize;
             let map = surface.state.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
-            Ok(map.get(NAME).and_then(|s| s.downcast_ref::<State>()).filter(|s| s.device == id).and_then(|s| s.output.clone()))
+            let state = map.get(NAME).and_then(|s| s.downcast_ref::<State>()).filter(|s| s.device == id);
+            Ok(state.and_then(|s| s.canvas.output(&surface.effect)).map(|t| t.srv.clone()))
         }
         // SAFETY: uploads on `device`.
         _ => images.get(image, |image| unsafe { upload_image(device, image) }).map(Some),
@@ -441,33 +453,23 @@ fn draw(
     snapshot: &Snapshot,
     cache: &mut Cache,
     state: &mut State,
-) -> Result<gpui::SurfaceTexture> {
+) -> Result<()> {
     let effect = snapshot.effect();
-    let frame = state.frame;
-    state.targets.resize_with(effect.passes.len(), Default::default);
+    // Before anything is drawn: a frame whose images can't be had leaves its targets alone.
+    let images = snapshot.images.iter().map(|image| image_view(device, &mut cache.images, image)).collect::<Result<Vec<_>>>()?;
     for (i, (p, pipeline)) in effect.passes.iter().zip(&mut cache.pipelines).enumerate() {
         let data = &snapshot.passes[i];
-        let w = written(p.pass.persistent, frame);
+        if !data.drawn {
+            continue;
+        }
         // SAFETY: everything bound below was made on `device`; the context is GPUI's, in the
         // clean state it gives passes; each binding outlives the draw that reads it.
         unsafe {
-            let fresh = state.targets[i][w].as_ref().is_some_and(|t| t.size == data.size && t.format == p.pass.format);
-            if !fresh {
-                let made = target(device, data.size, p.pass.format)?;
-                // New targets start clear, so a persistent pass's first frame reads nothing.
-                context.ClearRenderTargetView(&made.rtv, &[0.; 4]);
-                state.targets[i][w] = Some(made);
-            }
-            let out = state.targets[i][w].as_ref().unwrap();
-            match p.pass.clear {
-                Some(colour) => context.ClearRenderTargetView(&out.rtv, &colour),
-                None if p.pass.persistent => {
-                    // Draw over last frame's output, which the other target holds.
-                    if let Some(last) = state.targets[i][previous(frame)].as_ref().filter(|t| t.size == out.size && t.format == out.format) {
-                        context.CopyResource(&out.texture, &last.texture);
-                    }
-                }
-                None => {}
+            let out = state.canvas.target(effect, i, data.size, &mut cache.targets, || target(device, context, data.size, p.pass.format))?;
+            match (p.pass.clear, state.canvas.before(effect, i, data.size)) {
+                (Some(colour), _) => context.ClearRenderTargetView(&out.rtv, &colour),
+                (None, Some(last)) => context.CopyResource(&out.texture, &last.texture),
+                (None, None) => {}
             }
             if data.draws.is_empty() {
                 continue;
@@ -527,17 +529,11 @@ fn draw(
                 }
                 let mut views = Vec::new();
                 for (read, image) in p.reads.iter().zip(&d.images) {
-                    let view = match (image, read) {
-                        (Some(image), _) => image_view(device, &mut cache.images, image)?,
-                        (None, Read::Pass(k)) => {
-                            let wk = written(effect.passes[*k].pass.persistent, frame);
-                            state.targets[*k][wk].as_ref().map(|t| t.srv.clone())
-                        }
-                        // Nothing yet on the first frame: the shader reads zeros.
-                        (None, Read::Previous(k)) => state.targets[*k][previous(frame)].as_ref().map(|t| t.srv.clone()),
-                        (None, Read::Image(_)) => None,
-                    };
-                    views.push(view);
+                    // With nothing there yet, the shader reads zeros.
+                    views.push(match image {
+                        Some(image) => images[*image].clone(),
+                        None => state.canvas.read(effect, read).map(|t| t.srv.clone()),
+                    });
                 }
                 // Either stage may read texture j (t(2 + 2j), s(j)).
                 for (j, view) in views.iter().enumerate() {
@@ -561,21 +557,13 @@ fn draw(
             context.OMSetRenderTargets(None, None);
         }
     }
-    let last = effect.passes.len() - 1;
-    let output = state.targets[last][written(effect.passes[last].pass.persistent, frame)]
-        .as_ref()
-        .context("no output")?
-        .srv
-        .clone();
-    state.frame += 1;
-    state.output = Some(output.clone());
-    gpui::SurfaceTexture::new(output)
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::{Effect, Image, Input, Pass, Stream};
+    use crate::{Effect, Image, Input, Pass, Stream, Surface, backend::tests::{Gpu, SCRIBBLE, half_to_byte}};
     use gpui::D3D11Surface as _;
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -589,6 +577,45 @@ mod tests {
             }
         }
         (device.unwrap(), context.unwrap())
+    }
+
+    /// A device of its own, for the tests every backend runs.
+    pub(in crate::backend) struct Direct3D {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+    }
+
+    impl Gpu for Direct3D {
+        type Output = ID3D11ShaderResourceView;
+        type Texture = usize;
+
+        fn new() -> Option<Self> {
+            let (device, context) = device();
+            Some(Self { device, context })
+        }
+
+        fn draw(&self, frames: &[Arc<Snapshot>]) -> Vec<Self::Output> {
+            frames.iter().map(|f| Frame(f.clone()).encode(&self.device, &self.context).unwrap().view().clone()).collect()
+        }
+
+        fn read(&self, output: &Self::Output) -> Vec<[u8; 4]> {
+            read(&self.device, &self.context, output).1
+        }
+
+        fn scribble(&self, output: &Self::Output) {
+            // SAFETY: a surface's output is a target made on this device.
+            unsafe {
+                let mut target = None;
+                self.device.CreateRenderTargetView(&output.GetResource().unwrap(), None, Some(&mut target)).unwrap();
+                self.context.ClearRenderTargetView(&target.unwrap(), &SCRIBBLE.map(|c| c as f32 / 255.));
+            }
+        }
+
+        fn textures(&self, surface: &Surface) -> std::collections::HashSet<usize> {
+            let map = surface.state.lock().unwrap();
+            let state = map[NAME].downcast_ref::<State>().unwrap();
+            state.canvas.targets.iter().flatten().flatten().map(|(_, t)| t.texture.as_raw() as usize).collect()
+        }
     }
 
     /// The output texture's texels, RGBA, as 0..255 (half floats converted).
@@ -617,7 +644,7 @@ mod tests {
                 for x in 0..desc.Width as usize {
                     texels.push(if half {
                         let p = row.add(x * 8) as *const u16;
-                        std::array::from_fn(|c| (half_to_f32(*p.add(c)).clamp(0., 1.) * 255.).round() as u8)
+                        std::array::from_fn(|c| half_to_byte(*p.add(c)))
                     } else {
                         let p = row.add(x * 4);
                         std::array::from_fn(|c| *p.add(c))
@@ -627,12 +654,6 @@ mod tests {
             context.Unmap(&staging, 0);
             (desc.Width, texels)
         }
-    }
-
-    fn half_to_f32(h: u16) -> f32 {
-        let (sign, exp, frac) = ((h >> 15) as u32, ((h >> 10) & 31) as i32, (h & 1023) as f32);
-        let v = if exp == 0 { frac / 1024. * 2f32.powi(-14) } else { (1. + frac / 1024.) * 2f32.powi(exp - 15) };
-        if sign == 1 { -v } else { v }
     }
 
     fn run(effect: &Arc<Effect>, surface: &crate::Surface, size: [u32; 2], frame: crate::FrameData) -> (u32, Vec<[u8; 4]>) {
@@ -723,28 +744,8 @@ void main() { gl_FragColor = u_colour; }";
 
         /// Paints `source` over the whole window and returns the frame.
         fn paint(&mut self, source: gpui::SurfaceSource) -> image::RgbaImage {
-            use gpui::{
-                AlphaMode, Bounds, ContentMask, Corners, PaintSurface, ScaledPixels, Scene,
-                WindowBackgroundAppearance, point, size,
-            };
-            let side = self.side as f32;
-            let bounds = Bounds {
-                origin: point(ScaledPixels(0.), ScaledPixels(0.)),
-                size: size(ScaledPixels(side), ScaledPixels(side)),
-            };
-            let mut scene = Scene::default();
-            scene.insert_primitive(PaintSurface {
-                order: 0,
-                bounds,
-                content_mask: ContentMask { bounds },
-                corner_radii: Corners::default(),
-                opacity: 1.,
-                alpha_mode: AlphaMode::Straight,
-                source,
-            });
-            scene.finish();
             self.renderer
-                .render_to_image(&scene, WindowBackgroundAppearance::Opaque)
+                .render_to_image(&crate::backend::tests::scene(source, self.side as u32), gpui::WindowBackgroundAppearance::Opaque)
                 .expect("a rendered frame")
         }
     }
@@ -795,6 +796,69 @@ void main() { gl_FragColor = vec4(texture2D(u_last, v_uv).r + 0.25, 0.0, 0.0, 1.
             let snapshot = surface.snapshot([64, 64], effect.frame()).unwrap();
             let source = snapshot.source(&window.context()).unwrap();
             near(centre(&window.paint(source)), [want, 0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn gpui_presents_plasma_and_trails_again() {
+        let mut window = GpuiRenderer::new(64);
+        crate::backend::tests::a_window_presents_its_frames_again(|frame| {
+            let source = frame.source(&window.context()).unwrap();
+            window.paint(source)
+        });
+    }
+
+    #[test]
+    fn a_frame_that_fails_is_drawn_again_from_the_start() {
+        // A quarter more each frame, shown under a picture.
+        let sum = Pass::new(Program::fragment(SOLID).unwrap()).persistent().blend(Blend::Additive);
+        let show = Pass::new(Program::fragment("precision mediump float;
+uniform sampler2D u_sum;
+uniform sampler2D u_picture;
+varying vec2 v_uv;
+void main() { gl_FragColor = texture2D(u_sum, v_uv) + texture2D(u_picture, v_uv); }").unwrap());
+        let effect = Effect::new()
+            .pass("sum", sum)
+            .pass("show", show.input("u_sum", Input::pass("sum")).input("u_picture", Input::image("picture")))
+            .build()
+            .unwrap();
+        let surface = effect.surface();
+        let (device, context) = device();
+        let frame = |width| {
+            let picture = Image::rgba(Arc::new(image::RgbaImage::new(width, 1)), 1);
+            surface.snapshot([2, 2], effect.frame().values(&[("u_colour", &[0.25; 4])]).image("picture", picture)).unwrap()
+        };
+        let draw = |frame: &Arc<Snapshot>| Frame(frame.clone()).encode(&device, &context).map(|t| read(&device, &context, t.view()).1[0]);
+        near(draw(&frame(1)).unwrap(), [64; 4]);
+        // Wider than any texture can be. It mustn't count as drawn, nor leave its quarter behind.
+        let bad = frame(20000);
+        assert!(draw(&bad).is_err() && draw(&bad).is_err());
+        near(draw(&frame(1)).unwrap(), [128; 4]);
+    }
+
+    #[test]
+    fn only_loops_said_to_end_go_unchecked() {
+        // Direct3D's compiler can't tell how often this goes round, so it can't drop the check.
+        let program = || {
+            Program::fragment(
+                "precision mediump float;
+uniform float u_times;
+void main() {
+    float sum = 0.0;
+    for (float i = 0.0; i < u_times; i += 1.0) { sum += 0.125; }
+    gl_FragColor = vec4(sum);
+}",
+            )
+            .unwrap()
+        };
+        // SAFETY: it's only drawn with a count of four.
+        let assumed = unsafe { program().assume_loops_end() };
+        let length = |program: &Program| bytecode(&program.fragment, Stage::Fragment).unwrap().len();
+        assert!(length(&assumed) < length(&program()));
+        for program in [program(), assumed] {
+            let effect = Effect::new().pass("main", program).build().unwrap();
+            let (_, texels) = run(&effect, &effect.surface(), [2, 2], effect.frame().values(&[("u_times", &[4.])]));
+            near(texels[0], [128; 4]);
         }
     }
 

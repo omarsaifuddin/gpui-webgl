@@ -105,6 +105,8 @@ pub struct StageCode {
     /// The samplers this stage reads: (index i, name), texture i at binding 2 + 2i. Indices
     /// are the program's: a fragment shader's follow its vertex shader's.
     pub samplers: Vec<(u32, String)>,
+    /// Set by [`Program::assume_loops_end`].
+    pub(crate) loops_end: bool,
     /// Backend code made once per program: HLSL bytecode, Metal source.
     pub(crate) backend: OnceLock<Result<Arc<dyn std::any::Any + Send + Sync>, String>>,
 }
@@ -184,6 +186,20 @@ impl Program {
         all.sort();
         all.dedup();
         all
+    }
+
+    /// Leaves out the check naga adds to every loop to end one that doesn't, which on some GPUs
+    /// slows a pass that loops over many samples. (Direct3D's compiler drops it by itself where
+    /// it can tell how often a loop goes round.)
+    ///
+    /// # Safety
+    ///
+    /// Every loop in both shaders has to end, whatever their uniforms, textures and vertices
+    /// hold: one that doesn't is undefined behaviour.
+    pub unsafe fn assume_loops_end(mut self) -> Self {
+        self.vertex.loops_end = true;
+        self.fragment.loops_end = true;
+        self
     }
 
     /// Every sampler the program reads, by name, in index order (texture i at binding
@@ -285,7 +301,7 @@ fn stage_code(module: naga::Module, info: naga::valid::ModuleInfo, entry: String
         }
     }
     samplers.sort();
-    Ok(StageCode { module, info, entry, uniforms, block_size, samplers, backend: OnceLock::new() })
+    Ok(StageCode { module, info, entry, uniforms, block_size, samplers, loops_end: false, backend: OnceLock::new() })
 }
 
 fn uniform(module: &naga::Module, member: &naga::StructMember) -> Result<Uniform> {

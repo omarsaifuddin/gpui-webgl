@@ -11,7 +11,10 @@ use std::{
     any::Any,
     borrow::Cow,
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -242,8 +245,9 @@ impl Pass {
         self
     }
 
-    /// Keeps last frame's output for [`Input::Previous`] (two targets, alternating). Starts
-    /// cleared, and draws over the previous frame's output unless told to clear.
+    /// Keeps last frame's output for [`Input::Previous`] (two targets, alternating, if a pass
+    /// reads it so). Starts cleared, and draws over the previous frame's output unless told to
+    /// clear.
     pub fn persistent(mut self) -> Self {
         self.persistent = true;
         self.clear = None;
@@ -299,6 +303,10 @@ pub(crate) struct BuiltPass {
     pub capacity: usize,
     /// Per sampler of the program, in index order: what it reads.
     pub reads: Vec<Read>,
+    /// Whether a pass reads its last frame, so it needs two targets.
+    pub doubled: bool,
+    /// Whether what it draws outlasts the frame: it's doubled, or draws over its last frame.
+    pub keeps: bool,
 }
 
 /// What a sampler reads, resolved.
@@ -426,7 +434,11 @@ impl Effect {
                     .collect()
             };
             let uniforms = [stage_slots(&program.vertex.uniforms), stage_slots(&program.fragment.uniforms)];
-            built.push(BuiltPass { name, pass, uniforms, vertices, capacity, reads });
+            built.push(BuiltPass { name, pass, uniforms, vertices, capacity, reads, doubled: false, keeps: false });
+        }
+        for i in 0..built.len() {
+            built[i].doubled = built.iter().any(|p| p.reads.contains(&Read::Previous(i)));
+            built[i].keeps = built[i].doubled || built[i].pass.clear.is_none();
         }
         // A uniform shared by name must be the same shape everywhere.
         let mut shapes: HashMap<Slot, (crate::UniformType, Option<u32>)> = HashMap::new();
@@ -448,7 +460,7 @@ impl Effect {
 
     /// A new canvas of this effect, with targets of its own.
     pub fn surface(self: &Arc<Self>) -> Surface {
-        Surface { effect: self.clone(), state: Arc::default() }
+        Surface { effect: self.clone(), state: Arc::default(), drawn: Arc::default() }
     }
 
     /// Per-frame data for this effect.
@@ -564,18 +576,31 @@ impl Image {
         if !self.flip_y || pitch == 0 {
             return (bytes, pitch);
         }
-        (Cow::Owned(bytes.chunks_exact(pitch as usize).rev().flatten().copied().collect()), pitch)
+        (Cow::Owned(bytes.chunks_exact(pitch as usize).rev().collect::<Vec<_>>().concat()), pitch)
     }
 
-    /// The address naming the texels, and a weak reference that keeps it from being reused
-    /// while an upload is cached under it; `None` for a surface's output.
-    pub(crate) fn pin(&self) -> Option<(usize, Pin)> {
-        match &self.data {
-            ImageData::Rgba8 { pixels, .. } => Some((Arc::as_ptr(pixels) as usize, Pin::Rgba(Arc::downgrade(pixels)))),
-            ImageData::Float { values, .. } => Some((Arc::as_ptr(values) as usize, Pin::Float(Arc::downgrade(values)))),
-            ImageData::Surface(_) => None,
-        }
+    /// What names the texels, and a weak reference that keeps their address from being reused
+    /// while something is known by it; `None` for a surface's output.
+    pub(crate) fn pin(&self) -> Option<(Texels, Pin)> {
+        let (at, layout, pin) = match &self.data {
+            ImageData::Rgba8 { pixels, bgra } => (Arc::as_ptr(pixels) as usize, [u32::from(*bgra), 0, 0], Pin::Rgba(Arc::downgrade(pixels))),
+            ImageData::Float { width, height, channels, values } => {
+                (Arc::as_ptr(values) as usize, [*width, *height, *channels], Pin::Float(Arc::downgrade(values)))
+            }
+            ImageData::Surface(_) => return None,
+        };
+        Some((Texels { at, layout, flip_y: self.flip_y }, pin))
     }
+}
+
+/// An image's texels by their address, and how it reads them: equal for images that look the
+/// same while their stamps are equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Texels {
+    at: usize,
+    /// Whether they're BGRA; or their width, height and channels.
+    layout: [u32; 3],
+    flip_y: bool,
 }
 
 /// See [`Image::pin`].
@@ -744,6 +769,8 @@ pub struct Surface {
     pub(crate) effect: Arc<Effect>,
     /// Backend targets, by backend.
     pub(crate) state: Arc<Mutex<HashMap<&'static str, Box<dyn Any + Send>>>>,
+    /// Which frame its output holds, of all that any surface drew; 0 before its first.
+    pub(crate) drawn: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for Surface {
@@ -757,16 +784,28 @@ impl Surface {
         &self.effect
     }
 
+    /// Takes note that its output has changed, for the surfaces that read it.
+    pub(crate) fn redrawn(&self) {
+        static FRAMES: AtomicU64 = AtomicU64::new(0);
+        self.drawn.store(FRAMES.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+
     /// Snapshots a frame at `size` physical pixels.
     pub fn snapshot(&self, size: [u32; 2], frame: FrameData) -> Result<Arc<Snapshot>> {
         ensure!(Arc::ptr_eq(&frame.effect, &self.effect), "frame data from another effect");
         ensure!(size.iter().all(|s| (1..=16384).contains(s)), "invalid canvas size {size:?}");
         let mut passes = Vec::with_capacity(self.effect.passes.len());
+        let mut images = Vec::new();
         let whole = [Draw::new()];
-        for (i, p) in self.effect.passes.iter().enumerate() {
+        // The passes this frame needs: those that keep what they draw, the last, and any that
+        // one it needs reads. Only later passes read a pass, so they're gone through first.
+        let mut drawn: Vec<bool> = self.effect.passes.iter().map(|p| p.keeps).collect();
+        drawn[self.effect.passes.len() - 1] = true;
+        for (i, p) in self.effect.passes.iter().enumerate().rev() {
             let program = &p.pass.program;
             let samplers = program.samplers();
             let mut draws = Vec::new();
+            let others = images.len();
             for d in frame.draws.get(&i).map_or(&whole[..], Vec::as_slice) {
                 let mut blocks = [Vec::new(), Vec::new()];
                 for (stage, (code, _)) in program.stages().iter().enumerate() {
@@ -780,43 +819,55 @@ impl Surface {
                     }
                     blocks[stage] = block;
                 }
-                let mut images = Vec::with_capacity(samplers.len());
+                let mut reads = Vec::with_capacity(samplers.len());
                 for (sampler, read) in samplers.iter().zip(&p.reads) {
                     let image = match (d.images.iter().find(|(s, _)| s == sampler), read) {
-                        (Some((_, image)), _) => Some(image.clone()),
+                        (Some((_, image)), _) => Some(image),
                         (None, Read::Image(name)) => Some(
                             frame
                                 .images
                                 .get(name)
-                                .with_context(|| format!("pass {} reads image {name}, which the frame doesn't give", p.name))?
-                                .clone(),
+                                .with_context(|| format!("pass {} reads image {name}, which the frame doesn't give", p.name))?,
                         ),
-                        (None, _) => None,
+                        (None, Read::Pass(k)) => {
+                            drawn[*k] |= drawn[i];
+                            None
+                        }
+                        (None, Read::Previous(_)) => None,
                     };
-                    if let Some(image) = &image {
+                    if let Some(image) = image {
                         image.check().with_context(|| format!("pass {}, sampler {sampler}", p.name))?;
                         ensure!(
                             !matches!(&image.data, ImageData::Surface(s) if Arc::ptr_eq(&s.state, &self.state)),
                             "pass {} reads its own surface's output: make the pass persistent instead",
                             p.name
                         );
+                        images.push(image.clone());
                     }
-                    images.push(image);
+                    reads.push(image.map(|_| images.len() - 1));
                 }
-                draws.push(DrawFrame { viewport: d.viewport, blocks, images, blend: d.blend.unwrap_or(p.pass.blend), constant: d.constant });
+                draws.push(DrawFrame { viewport: d.viewport, blocks, images: reads, blend: d.blend.unwrap_or(p.pass.blend), constant: d.constant });
             }
             let target = match p.pass.size {
                 TargetSize::Scale(s) => size.map(|v| ((v as f32 * s).round() as u32).max(1)),
                 TargetSize::Fixed(w, h) => [w.max(1), h.max(1)],
             };
-            passes.push(PassFrame {
-                size: target,
-                draws,
-                vertices: frame.vertices.get(&i).cloned(),
-                instances: frame.instances.get(&i).copied().unwrap_or(p.capacity),
+            passes.push(if drawn[i] {
+                PassFrame {
+                    size: target,
+                    drawn: true,
+                    draws,
+                    vertices: frame.vertices.get(&i).map(|v| v.iter().map(|v| v.to_bits()).collect()),
+                    instances: frame.instances.get(&i).copied().unwrap_or(p.capacity),
+                }
+            } else {
+                // Checked like the others, then left out: a change here changes nothing.
+                images.truncate(others);
+                PassFrame { size: target, ..Default::default() }
             });
         }
-        Ok(Arc::new(Snapshot { surface: self.clone(), size, passes }))
+        passes.reverse();
+        Ok(Arc::new(Snapshot { surface: self.clone(), size, passes: Arc::new(passes), images }))
     }
 
     /// Paints into logical `bounds` with uniforms by name, at the size GPUI snaps them to.
@@ -837,23 +888,27 @@ impl Surface {
     }
 }
 
-/// A pass's data in one frame.
-#[derive(Clone, Debug)]
+/// A pass's data in one frame. Numbers only (floats that matter as their bits), so that equal
+/// ones draw the same.
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct PassFrame {
     pub size: [u32; 2],
+    /// Whether the frame needs this pass; if not, the rest is left empty.
+    pub drawn: bool,
     pub draws: Vec<DrawFrame>,
-    pub vertices: Option<Vec<f32>>,
+    pub vertices: Option<Vec<u32>>,
     pub instances: usize,
 }
 
 /// One draw of a pass, resolved.
-#[derive(Clone, Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct DrawFrame {
     pub viewport: Option<[f32; 4]>,
     /// Packed uniform blocks: vertex, fragment.
     pub blocks: [Vec<u32>; 2],
-    /// Per sampler: the image it reads, or `None` to read the pass it's bound to.
-    pub images: Vec<Option<Image>>,
+    /// Per sampler: which of the snapshot's images it reads, or `None` to read the pass it's
+    /// bound to.
+    pub images: Vec<Option<usize>>,
     pub blend: Blend,
     pub constant: f32,
 }
@@ -869,7 +924,9 @@ impl DrawFrame {
 pub struct Snapshot {
     pub(crate) surface: Surface,
     pub(crate) size: [u32; 2],
-    pub(crate) passes: Vec<PassFrame>,
+    /// Shared with what the surface remembers of its last frame.
+    pub(crate) passes: Arc<Vec<PassFrame>>,
+    pub(crate) images: Vec<Image>,
 }
 
 impl std::fmt::Debug for Snapshot {
@@ -1014,6 +1071,20 @@ void main() { gl_FragColor = u_colour; }";
             let got = back(to_half(v));
             assert!((got - v).abs() <= v.abs() / 1024. + 1e-7, "{v} came back {got}");
         }
+    }
+
+    #[test]
+    fn flipping_an_image_turns_its_rows_over_and_nothing_else() {
+        // Three texels across and five rows, each saying where it is.
+        let pixels = image::RgbaImage::from_fn(3, 5, |x, y| image::Rgba([x as u8, y as u8, 7, 9]));
+        let image = Image::rgba(Arc::new(pixels), 1).flip_y();
+        let (bytes, pitch) = image.bytes();
+        let want: Vec<u8> = (0..5).rev().flat_map(|y| (0..3).flat_map(move |x| [x, y, 7, 9])).collect();
+        assert_eq!((&*bytes, pitch), (&want[..], 12));
+        // 1, 2, 4 and 8 down a column, as half floats: 0x3c00, 0x4000, 0x4400 and 0x4800.
+        let column = Image::float(1, 4, 1, Arc::new(vec![1., 2., 4., 8.]), 1).unwrap().flip_y();
+        let (bytes, pitch) = column.bytes();
+        assert_eq!((&*bytes, pitch), (&[0, 0x48, 0, 0x44, 0, 0x40, 0, 0x3c][..], 2));
     }
 
     #[test]
