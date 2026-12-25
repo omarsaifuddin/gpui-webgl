@@ -80,7 +80,9 @@ impl<V: Clone> Uploads<V> {
 
     /// Lets go of the uploads of images whose texels are gone.
     pub fn prune(&mut self) {
-        self.map.retain(|_, (pin, _, _)| pin.alive());
+        if !self.map.is_empty() {
+            self.map.retain(|_, (pin, _, _)| pin.alive());
+        }
     }
 }
 
@@ -115,6 +117,17 @@ impl<T> Default for Canvas<T> {
 }
 
 impl<T> Canvas<T> {
+    /// Whether `snapshot` draws the same as the last frame, without modifying state.
+    pub fn is_unchanged(&self, snapshot: &Arc<Snapshot>) -> bool {
+        let Some(last) = &self.last else {
+            return false;
+        };
+        if std::ptr::eq(last.snapshot.as_ptr(), Arc::as_ptr(snapshot)) {
+            return true;
+        }
+        last.same(&Drawn::new(snapshot))
+    }
+
     /// What to remember `snapshot` by if it has to be drawn, for [`Self::drew`]; `None` if the
     /// last frame drew the same. Until `drew`, no frame counts as the last, so one that fails is
     /// drawn again.
@@ -162,11 +175,11 @@ impl<T> Canvas<T> {
             _ if own => None,
             _ => shared.0.get(&(i, size)).and_then(Weak::upgrade),
         };
-        let target = match held {
-            Some(target) => target,
-            None => Arc::new(make()?),
+        let (target, created) = match held {
+            Some(target) => (target, false),
+            None => (Arc::new(make()?), true),
         };
-        if !own {
+        if !own && created {
             shared.0.retain(|_, target| target.strong_count() > 0);
             shared.0.insert((i, size), Arc::downgrade(&target));
         }

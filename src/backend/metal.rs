@@ -374,6 +374,7 @@ fn draw(
     let images = snapshot.images.iter().map(|image| image_texture(device, commands, &mut cache.images, image)).collect::<Result<Vec<_>>>()?;
     let shared = cache.targets.entry(Retained::as_ptr(&commands.commandQueue()) as usize).or_default();
     let frame = state.canvas.frame;
+    let mut completed_flags: Vec<Arc<AtomicBool>> = Vec::new();
     for (i, (p, pipeline)) in effect.passes.iter().zip(&mut cache.pipelines).enumerate() {
         let data = &snapshot.passes[i];
         if !data.drawn {
@@ -395,20 +396,11 @@ fn draw(
             // Metal doesn't clear new textures. One made for a frame that never ran is still new.
             (None, None) => (out.made == frame).then_some([0.; 4]),
         };
-        let mut draws = Vec::with_capacity(data.draws.len());
         for d in &data.draws {
-            let state_for = pipeline.state(device, d.blend)?;
-            let mut views = Vec::new();
-            for (read, image) in p.reads.iter().zip(&d.images) {
-                views.push(match image {
-                    Some(image) => images[*image].clone(),
-                    None => state.canvas.read(effect, read).map(|t| t.texture.clone()),
-                });
-            }
-            draws.push((d, state_for, views));
+            pipeline.state(device, d.blend)?;
         }
         let vertices = match &data.vertices {
-            Some(v) => Some(pooled(device, commands, state.pool.entry(i).or_default(), v)?),
+            Some(v) => Some(pooled(device, &mut completed_flags, state.pool.entry(i).or_default(), &v.data)?),
             None => None,
         };
         let pass = MTLRenderPassDescriptor::new();
@@ -424,6 +416,9 @@ fn draw(
         }
         a.setStoreAction(MTLStoreAction::Store);
         let e = commands.renderCommandEncoderWithDescriptor(&pass).context("render encoder")?;
+        let program = &p.pass.program;
+        let has_vs_samplers = !program.vertex.samplers.is_empty();
+        let has_fs_samplers = !program.fragment.samplers.is_empty();
         // SAFETY: stream lengths were checked when the effect was built and the frame
         // snapshotted; inline bytes are copied at once; the command buffer retains what's bound.
         unsafe {
@@ -435,8 +430,9 @@ fn draw(
                 Topology::TriangleStrip => MTLPrimitiveType::TriangleStrip,
                 Topology::TriangleList => MTLPrimitiveType::Triangle,
             };
-            for (d, state_for, views) in &draws {
-                e.setRenderPipelineState(state_for);
+            for d in &data.draws {
+                let state_for = pipeline.state(device, d.blend)?;
+                e.setRenderPipelineState(&state_for);
                 let [x, y, width, height] = d.rect(data.size);
                 e.setViewport(MTLViewport { originX: x as f64, originY: y as f64, width: width as f64, height: height as f64, znear: 0., zfar: 1. });
                 e.setBlendColorRed_green_blue_alpha(d.constant, d.constant, d.constant, d.constant);
@@ -446,12 +442,19 @@ fn draw(
                 if let Some(x) = d.blocks[1].first() {
                     e.setFragmentBytes_length_atIndex(NonNull::from(x).cast(), d.blocks[1].len() * 4, 0);
                 }
-                // Either stage may read texture j.
-                for (j, view) in views.iter().enumerate() {
-                    e.setVertexTexture_atIndex(view.as_deref(), j);
-                    e.setFragmentTexture_atIndex(view.as_deref(), j);
-                    e.setVertexSamplerState_atIndex(Some(&pipeline.sampler), j);
-                    e.setFragmentSamplerState_atIndex(Some(&pipeline.sampler), j);
+                for (j, (read, image)) in p.reads.iter().zip(&d.images).enumerate() {
+                    let view = match image {
+                        Some(image) => images[*image].as_deref(),
+                        None => state.canvas.read(effect, read).map(|t| &*t.texture),
+                    };
+                    if has_vs_samplers {
+                        e.setVertexTexture_atIndex(view, j);
+                        e.setVertexSamplerState_atIndex(Some(&pipeline.sampler), j);
+                    }
+                    if has_fs_samplers {
+                        e.setFragmentTexture_atIndex(view, j);
+                        e.setFragmentSamplerState_atIndex(Some(&pipeline.sampler), j);
+                    }
                 }
                 match &pipeline.indices {
                     Some((buffer, count)) => e.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
@@ -468,12 +471,21 @@ fn draw(
         }
         e.endEncoding();
     }
+    if !completed_flags.is_empty() {
+        let done = block2::RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            for flag in &completed_flags {
+                flag.store(false, Ordering::Release);
+            }
+        });
+        // SAFETY: the block is copied by Metal and only touches atomics.
+        unsafe { commands.addCompletedHandler(block2::RcBlock::as_ptr(&done)) };
+    }
     Ok(())
 }
 
 /// A buffer holding `data` that no in-flight command buffer reads, from `pool` (made when all
 /// are in use); marked free again when `commands` completes.
-fn pooled(device: &Device, commands: &ProtocolObject<dyn MTLCommandBuffer>, pool: &mut Vec<Pooled>, data: &[u32]) -> Result<Obj<dyn MTLBuffer>> {
+fn pooled(device: &Device, completed_flags: &mut Vec<Arc<AtomicBool>>, pool: &mut Vec<Pooled>, data: &[f32]) -> Result<Obj<dyn MTLBuffer>> {
     let bytes = std::mem::size_of_val(data);
     let free = pool.iter().position(|p| !p.in_flight.load(Ordering::Acquire) && p.buffer.length() >= bytes);
     let index = match free {
@@ -487,10 +499,7 @@ fn pooled(device: &Device, commands: &ProtocolObject<dyn MTLCommandBuffer>, pool
     // SAFETY: the buffer is shared, at least `bytes` long and not read by the GPU now.
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), pooled.buffer.contents().as_ptr().cast::<u8>(), bytes) };
     pooled.in_flight.store(true, Ordering::Release);
-    let flag = pooled.in_flight.clone();
-    let done = block2::RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| flag.store(false, Ordering::Release));
-    // SAFETY: the block is copied by Metal and only touches an atomic.
-    unsafe { commands.addCompletedHandler(block2::RcBlock::as_ptr(&done)) };
+    completed_flags.push(pooled.in_flight.clone());
     Ok(pooled.buffer.clone())
 }
 

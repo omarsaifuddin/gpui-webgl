@@ -395,7 +395,7 @@ impl Effect {
             }
             let mut reads = Vec::new();
             let samplers = program.samplers();
-            for sampler in &samplers {
+            for sampler in samplers {
                 let input = pass
                     .inputs
                     .iter()
@@ -467,7 +467,8 @@ impl Effect {
     pub fn frame(self: &Arc<Self>) -> FrameData {
         FrameData {
             effect: self.clone(),
-            uniforms: vec![None; self.slots.len()],
+            uniform_ranges: vec![None; self.slots.len()],
+            uniform_arena: Vec::new(),
             vertices: HashMap::new(),
             instances: HashMap::new(),
             images: HashMap::new(),
@@ -576,7 +577,11 @@ impl Image {
         if !self.flip_y || pitch == 0 {
             return (bytes, pitch);
         }
-        (Cow::Owned(bytes.chunks_exact(pitch as usize).rev().collect::<Vec<_>>().concat()), pitch)
+        let mut flipped = Vec::with_capacity(bytes.len());
+        for row in bytes.chunks_exact(pitch as usize).rev() {
+            flipped.extend_from_slice(row);
+        }
+        (Cow::Owned(flipped), pitch)
     }
 
     /// What names the texels, and a weak reference that keeps their address from being reused
@@ -624,6 +629,8 @@ impl Pin {
 pub struct Draw {
     pub(crate) viewport: Option<[f32; 4]>,
     pub(crate) values: Vec<(String, Vec<f32>)>,
+    pub(crate) slots: Vec<(Slot, usize, usize)>,
+    pub(crate) arena: Vec<f32>,
     pub(crate) images: Vec<(String, Image)>,
     pub(crate) blend: Option<Blend>,
     pub(crate) constant: f32,
@@ -631,7 +638,7 @@ pub struct Draw {
 
 impl Default for Draw {
     fn default() -> Self {
-        Self { viewport: None, values: Vec::new(), images: Vec::new(), blend: None, constant: 1. }
+        Self { viewport: None, values: Vec::new(), slots: Vec::new(), arena: Vec::new(), images: Vec::new(), blend: None, constant: 1. }
     }
 }
 
@@ -650,6 +657,14 @@ impl Draw {
     /// Uniforms by name for this draw, over the frame's.
     pub fn values(mut self, values: &[Value]) -> Self {
         self.values.extend(values.iter().map(|(n, v)| (n.to_string(), v.to_vec())));
+        self
+    }
+
+    /// Sets a uniform by slot for this draw, over the frame's, without allocating per uniform.
+    pub fn set(mut self, slot: Slot, values: &[f32]) -> Self {
+        let start = self.arena.len();
+        self.arena.extend_from_slice(values);
+        self.slots.push((slot, start, values.len()));
         self
     }
 
@@ -696,8 +711,9 @@ pub(crate) fn to_half(v: f32) -> u16 {
 /// One frame's uniforms, vertex data, instance counts and images.
 pub struct FrameData {
     effect: Arc<Effect>,
-    uniforms: Vec<Option<Vec<f32>>>,
-    vertices: HashMap<usize, Vec<f32>>,
+    uniform_ranges: Vec<Option<(usize, usize)>>,
+    uniform_arena: Vec<f32>,
+    vertices: HashMap<usize, Vertices>,
     instances: HashMap<usize, usize>,
     images: HashMap<String, Image>,
     draws: HashMap<usize, Vec<Draw>>,
@@ -708,7 +724,9 @@ impl FrameData {
     pub fn values(mut self, values: &[Value]) -> Self {
         for (name, v) in values {
             if let Some(slot) = self.effect.slot(name) {
-                self.uniforms[slot.0] = Some(v.to_vec());
+                let start = self.uniform_arena.len();
+                self.uniform_arena.extend_from_slice(v);
+                self.uniform_ranges[slot.0] = Some((start, v.len()));
             }
         }
         self
@@ -716,8 +734,15 @@ impl FrameData {
 
     /// Sets a uniform by slot.
     pub fn set(mut self, slot: Slot, values: &[f32]) -> Self {
-        self.uniforms[slot.0] = Some(values.to_vec());
+        let start = self.uniform_arena.len();
+        self.uniform_arena.extend_from_slice(values);
+        self.uniform_ranges[slot.0] = Some((start, values.len()));
         self
+    }
+
+    fn uniform_slice(&self, slot: Slot) -> Option<&[f32]> {
+        let (start, len) = self.uniform_ranges[slot.0]?;
+        Some(&self.uniform_arena[start..start + len])
     }
 
     /// Replaces pass `pass`'s first stream's data this frame (same layout and length).
@@ -725,7 +750,16 @@ impl FrameData {
         let i = self.effect.pass_index(pass)?;
         let stream = &self.effect.passes[i].pass.streams[0];
         ensure!(data.len() == stream.data.len(), "pass {pass}'s vertices changed length");
-        self.vertices.insert(i, data);
+        self.vertices.insert(i, Vertices { data, stamp: None });
+        Ok(self)
+    }
+
+    /// Like [`Self::vertices`], with a caller-supplied `stamp` for O(1) frame-change checks.
+    pub fn vertices_stamped(mut self, pass: &str, data: Vec<f32>, stamp: u64) -> Result<Self> {
+        let i = self.effect.pass_index(pass)?;
+        let stream = &self.effect.passes[i].pass.streams[0];
+        ensure!(data.len() == stream.data.len(), "pass {pass}'s vertices changed length");
+        self.vertices.insert(i, Vertices { data, stamp: Some(stamp) });
         Ok(self)
     }
 
@@ -811,9 +845,12 @@ impl Surface {
                 for (stage, (code, _)) in program.stages().iter().enumerate() {
                     let mut block = vec![0u32; code.block_size as usize / 4];
                     for (slot, uniform) in &p.uniforms[stage] {
-                        let v = match d.values.iter().find(|(n, _)| *n == uniform.name) {
-                            Some((_, v)) => v,
-                            None => frame.uniforms[slot.0].as_ref().with_context(|| format!("missing uniform {}", uniform.name))?,
+                        let v = if let Some((_, start, len)) = d.slots.iter().rev().find(|(s, _, _)| *s == *slot) {
+                            &d.arena[*start..*start + *len]
+                        } else if let Some((_, v)) = d.values.iter().rev().find(|(n, _)| *n == uniform.name) {
+                            v.as_slice()
+                        } else {
+                            frame.uniform_slice(*slot).with_context(|| format!("missing uniform {}", uniform.name))?
                         };
                         uniform.pack(v, &mut block)?;
                     }
@@ -857,7 +894,7 @@ impl Surface {
                     size: target,
                     drawn: true,
                     draws,
-                    vertices: frame.vertices.get(&i).map(|v| v.iter().map(|v| v.to_bits()).collect()),
+                    vertices: frame.vertices.get(&i).cloned(),
                     instances: frame.instances.get(&i).copied().unwrap_or(p.capacity),
                 }
             } else {
@@ -888,6 +925,23 @@ impl Surface {
     }
 }
 
+/// Dynamic vertex data for a pass, compared bit-exactly (or by stamp when provided).
+#[derive(Clone, Debug)]
+pub(crate) struct Vertices {
+    pub data: Vec<f32>,
+    pub stamp: Option<u64>,
+}
+
+impl PartialEq for Vertices {
+    fn eq(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.stamp, other.stamp) {
+            return a == b;
+        }
+        self.data.len() == other.data.len()
+            && self.data.iter().zip(&other.data).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+}
+
 /// A pass's data in one frame. Numbers only (floats that matter as their bits), so that equal
 /// ones draw the same.
 #[derive(Debug, Default, PartialEq)]
@@ -896,7 +950,7 @@ pub(crate) struct PassFrame {
     /// Whether the frame needs this pass; if not, the rest is left empty.
     pub drawn: bool,
     pub draws: Vec<DrawFrame>,
-    pub vertices: Option<Vec<u32>>,
+    pub vertices: Option<Vertices>,
     pub instances: usize,
 }
 
@@ -1098,5 +1152,29 @@ void main() { gl_FragColor = u_colour; }";
         assert!(format!("{:#}", no_dir.unwrap_err()).contains("missing uniform u_dir"));
         let no_image = surface.snapshot([4, 4], effect.frame().values(&[("u_dir", &[0., 0.])]));
         assert!(format!("{:#}", no_image.unwrap_err()).contains("image wall"));
+    }
+
+    #[test]
+    fn draw_slot_overrides_and_stamped_vertices() {
+        let effect = Effect::fragment(SOLID).unwrap();
+        let colour = effect.slot("u_colour").unwrap();
+        let surface = effect.surface();
+        let frame = effect.frame().set(colour, &[0., 0., 0., 1.]).draws(
+            "main",
+            [Draw::new().set(colour, &[0.25, 0.5, 0.75, 1.])],
+        ).unwrap();
+        let snapshot = surface.snapshot([2, 2], frame).unwrap();
+        assert_eq!(f32::from_bits(snapshot.passes[0].draws[0].blocks[1][0]), 0.25);
+        assert_eq!(f32::from_bits(snapshot.passes[0].draws[0].blocks[1][2]), 0.75);
+
+        let a = surface.snapshot(
+            [2, 2],
+            effect.frame().set(colour, &[1.; 4]).vertices_stamped("main", vec![-1.; 8], 42).unwrap(),
+        ).unwrap();
+        let b = surface.snapshot(
+            [2, 2],
+            effect.frame().set(colour, &[1.; 4]).vertices_stamped("main", vec![0.; 8], 42).unwrap(),
+        ).unwrap();
+        assert_eq!(a.passes[0].vertices, b.passes[0].vertices);
     }
 }

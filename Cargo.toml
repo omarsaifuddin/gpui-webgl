@@ -53,3 +53,9 @@ name = "plasma"
 
 [[example]]
 name = "trails"
+
+[patch."https://github.com/omarsaifuddin/gpui-paint-surface"]
+gpui = { path = "../gpui-paint-surface/crates/gpui" }
+gpui_platform = { path = "../gpui-paint-surface/crates/gpui_platform" }
+gpui_renderer_d3d11 = { path = "../gpui-paint-surface/crates/gpui_renderer_d3d11" }
+gpui_renderer_wgpu = { path = "../gpui-paint-surface/crates/gpui_renderer_wgpu" }

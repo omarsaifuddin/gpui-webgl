@@ -3,14 +3,7 @@
 //! uniform buffers and bind groups once per surface; a frame records into GPUI's own command
 //! encoder, before its window pass, unless the surface already shows it.
 
-use std::{
-    borrow::Cow,
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use anyhow::{Context as _, Result};
 
@@ -125,12 +118,17 @@ struct Target {
 }
 
 /// What a pass's draws bind, kept for as long as they bind the same.
-#[derive(Default)]
 struct Bound {
     /// Per stage: its uniform buffer, a block per draw, and the words in it.
     blocks: [Option<(wgpu::Buffer, Vec<u32>)>; 2],
-    /// Per draw, newest first: bind groups and the views in them.
-    groups: Vec<Vec<(Vec<wgpu::TextureView>, wgpu::BindGroup)>>,
+    /// Bind groups shared across draws with matching textures, newest first.
+    groups: Vec<(Vec<wgpu::TextureView>, wgpu::BindGroup)>,
+}
+
+impl Default for Bound {
+    fn default() -> Self {
+        Self { blocks: [None, None], groups: Vec::new() }
+    }
 }
 
 #[derive(Default)]
@@ -141,16 +139,26 @@ struct State {
     bound: Vec<Bound>,
     /// Per pass: a buffer for its replaced first stream.
     dynamic: HashMap<usize, wgpu::Buffer>,
-    /// Set once the last frame's commands have run, by a callback that's dropped with them.
-    ran: Arc<AtomicBool>,
+    /// Shared per-frame submission token from the last frame that drew.
+    ran: Option<Arc<gpui_renderer_wgpu::FrameSubmitted>>,
+    scratch: Vec<u32>,
+    views_scratch: Vec<wgpu::TextureView>,
 }
 
 impl State {
     /// Takes back the last frame if its commands were dropped before they ran, which GPUI does
     /// when it can't record the rest of the window's frame.
     fn settle(&mut self) {
-        if Arc::get_mut(&mut self.ran).is_some_and(|ran| !*ran.get_mut()) {
+        if self.ran.as_ref().is_some_and(|ran| ran.is_dropped()) {
             self.canvas.undo();
+            for b in &mut self.bound {
+                for slot in &mut b.blocks {
+                    if let Some((_, held)) = slot {
+                        held.clear();
+                    }
+                }
+            }
+            self.ran = None;
         }
     }
 }
@@ -199,7 +207,7 @@ fn build(device: &wgpu::Device, snapshot: &Snapshot) -> Result<Vec<Pipeline>> {
             visibility,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
+                has_dynamic_offset: true,
                 min_binding_size: wgpu::BufferSize::new(size as u64),
             },
             count: None,
@@ -302,29 +310,27 @@ fn target(device: &wgpu::Device, size: [u32; 2], format: Format) -> Result<Targe
         texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&Default::default());
-    let shown = gpui_renderer_wgpu::WgpuTexture::new(device, &texture)?;
+    let shown = gpui_renderer_wgpu::WgpuTexture::from_view(device, &texture, view.clone())?;
     Ok(Target { texture, view, shown })
 }
 
 impl gpui_renderer_wgpu::WgpuSurfacePass for Frame {
-    fn encode(&self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) -> Result<gpui_renderer_wgpu::WgpuTexture> {
+    fn encode(&self, ctx: &mut gpui_renderer_wgpu::WgpuSurfaceContext<'_>) -> Result<gpui_renderer_wgpu::WgpuTexture> {
         let snapshot = &self.0;
         snapshot.with_cache(NAME, Cache::default, |cache| {
-            if cache.device.as_ref() != Some(device) || cache.pipelines.is_empty() {
-                let empty = Some(target(device, [1, 1], Format::Rgba8)?.view);
-                *cache = Cache { device: Some(device.clone()), pipelines: build(device, snapshot)?, empty, ..Default::default() };
+            if cache.device.as_ref() != Some(ctx.device) || cache.pipelines.is_empty() {
+                let empty = Some(target(ctx.device, [1, 1], Format::Rgba8)?.view);
+                *cache = Cache { device: Some(ctx.device.clone()), pipelines: build(ctx.device, snapshot)?, empty, ..Default::default() };
             }
             cache.images.prune();
             snapshot.with_state(NAME, State::default, |state| {
-                if state.device.as_ref() != Some(device) {
-                    *state = State { device: Some(device.clone()), ..Default::default() };
+                if state.device.as_ref() != Some(ctx.device) {
+                    *state = State { device: Some(ctx.device.clone()), ..Default::default() };
                 }
                 state.settle();
                 if let Some(now) = state.canvas.changed(snapshot) {
-                    draw(device, queue, encoder, snapshot, cache, state)?;
-                    state.ran = Arc::default();
-                    let ran = state.ran.clone();
-                    encoder.on_submitted_work_done(move || ran.store(true, Ordering::Relaxed));
+                    draw(ctx, snapshot, cache, state)?;
+                    state.ran = Some(ctx.submitted.clone());
                     state.canvas.drew(snapshot, now);
                 }
                 Ok(state.canvas.output(snapshot.effect()).context("no output")?.shown.clone())
@@ -377,19 +383,27 @@ fn image_view(device: &wgpu::Device, queue: &wgpu::Queue, images: &mut Uploads<w
     }
 }
 
+fn write_staged(
+    ctx: &mut gpui_renderer_wgpu::WgpuSurfaceContext<'_>,
+    buffer: &wgpu::Buffer,
+    bytes: &[u8],
+) {
+    if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) {
+        ctx.staging_belt.write_buffer(ctx.encoder, buffer, 0, size).copy_from_slice(bytes);
+    }
+}
+
 fn draw(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    encoder: &mut wgpu::CommandEncoder,
+    ctx: &mut gpui_renderer_wgpu::WgpuSurfaceContext<'_>,
     snapshot: &Snapshot,
     cache: &mut Cache,
     state: &mut State,
 ) -> Result<()> {
     let effect = snapshot.effect();
     // Before anything is drawn: a frame whose images can't be had leaves its targets alone.
-    let images = snapshot.images.iter().map(|image| image_view(device, queue, &mut cache.images, image)).collect::<Result<Vec<_>>>()?;
+    let images = snapshot.images.iter().map(|image| image_view(ctx.device, ctx.queue, &mut cache.images, image)).collect::<Result<Vec<_>>>()?;
     state.bound.resize_with(effect.passes.len(), Default::default);
-    let align = device.limits().min_uniform_buffer_offset_alignment as u64;
+    let align = ctx.device.limits().min_uniform_buffer_offset_alignment as u64;
     for (i, (p, pipeline)) in effect.passes.iter().zip(&mut cache.pipelines).enumerate() {
         let data = &snapshot.passes[i];
         let bound = &mut state.bound[i];
@@ -397,12 +411,12 @@ fn draw(
             *bound = Default::default();
             continue;
         }
-        let out = state.canvas.target(effect, i, data.size, &mut cache.targets, || target(device, data.size, p.pass.format))?;
+        let out = state.canvas.target(effect, i, data.size, &mut cache.targets, || target(ctx.device, data.size, p.pass.format))?;
         let load = match p.pass.clear {
             Some([r, g, b, a]) => wgpu::LoadOp::Clear(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: a as f64 }),
             None => {
                 if let Some(last) = state.canvas.before(effect, i, data.size) {
-                    encoder.copy_texture_to_texture(last.texture.as_image_copy(), out.texture.as_image_copy(), out.texture.size());
+                    ctx.encoder.copy_texture_to_texture(last.texture.as_image_copy(), out.texture.as_image_copy(), out.texture.size());
                 }
                 wgpu::LoadOp::Load
             }
@@ -410,21 +424,26 @@ fn draw(
         let program = &p.pass.program;
         // Each draw's blocks, `align` apart in one buffer per stage.
         let mut sizes = [0u64; 2];
+        let mut steps = [0u32; 2];
         for (stage, code) in [&program.vertex, &program.fragment].into_iter().enumerate() {
             if code.block_size == 0 || data.draws.is_empty() {
                 continue;
             }
             let size = (code.block_size as u64).next_multiple_of(16);
             sizes[stage] = size;
-            let step = size.next_multiple_of(align) as usize / 4;
-            let mut words = vec![0; step * data.draws.len()];
-            for (words, d) in words.chunks_exact_mut(step).zip(&data.draws) {
+            let stride = size.next_multiple_of(align);
+            steps[stage] = stride as u32;
+            let step = stride as usize / 4;
+            state.scratch.clear();
+            state.scratch.resize(step * data.draws.len(), 0);
+            for (words, d) in state.scratch.chunks_exact_mut(step).zip(&data.draws) {
                 words[..d.blocks[stage].len()].copy_from_slice(&d.blocks[stage]);
             }
-            let wanted = as_bytes(&words).len() as u64;
+            let bytes = as_bytes(&state.scratch);
+            let wanted = bytes.len() as u64;
             let slot = &mut bound.blocks[stage];
             if slot.as_ref().is_none_or(|(buffer, _)| buffer.size() < wanted) {
-                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("gpui-webgl uniforms"),
                     size: wanted,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -434,60 +453,75 @@ fn draw(
                 bound.groups.clear();
             }
             let (buffer, held) = slot.as_mut().unwrap();
-            if *held != words {
-                queue.write_buffer(buffer, 0, as_bytes(&words));
-                *held = words;
+            if held != &state.scratch {
+                write_staged(ctx, buffer, bytes);
+                held.clear();
+                held.extend_from_slice(&state.scratch);
             }
         }
         // Reading a pass with two targets goes back and forth between two groups.
         let kept = 1 + usize::from(p.reads.iter().any(|r| matches!(r, Read::Pass(k) | Read::Previous(k) if effect.passes[*k].doubled)));
-        bound.groups.resize_with(data.draws.len(), Vec::new);
-        let mut groups = Vec::with_capacity(data.draws.len());
+        let max_groups = (kept * data.draws.len()).max(kept);
+        let n_offsets = usize::from(sizes[0] > 0) + usize::from(sizes[1] > 0);
+        let mut draw_bindings = Vec::with_capacity(data.draws.len());
         for (k, d) in data.draws.iter().enumerate() {
-            pipeline.variant(device, p, d.blend);
-            let mut views = Vec::new();
+            pipeline.variant(ctx.device, p, d.blend);
+            state.views_scratch.clear();
             for (read, image) in p.reads.iter().zip(&d.images) {
                 let view = match image {
                     Some(image) => images[*image].as_ref(),
                     None => state.canvas.read(effect, read).map(|t| &t.view),
                 };
-                views.push(view.or(cache.empty.as_ref()).context("no empty texture")?.clone());
+                state.views_scratch.push(view.or(cache.empty.as_ref()).context("no empty texture")?.clone());
             }
-            if let Some((_, group)) = bound.groups[k].iter().find(|(of, _)| *of == views) {
-                groups.push(group.clone());
-                continue;
-            }
-            let mut entries: Vec<wgpu::BindGroupEntry> = Vec::new();
-            for (stage, block) in bound.blocks.iter().enumerate() {
-                if let (Some((buffer, _)), Some(size)) = (block, wgpu::BufferSize::new(sizes[stage])) {
-                    let offset = k as u64 * sizes[stage].next_multiple_of(align);
-                    entries.push(wgpu::BindGroupEntry {
-                        binding: stage as u32,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset, size: Some(size) }),
-                    });
+            let group_idx = if let Some(idx) = bound.groups.iter().position(|(of, _)| of.as_slice() == state.views_scratch.as_slice()) {
+                idx
+            } else {
+                let mut entries: Vec<wgpu::BindGroupEntry> = Vec::new();
+                for (stage, block) in bound.blocks.iter().enumerate() {
+                    if let (Some((buffer, _)), Some(size)) = (block, wgpu::BufferSize::new(sizes[stage])) {
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: stage as u32,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: Some(size) }),
+                        });
+                    }
+                }
+                for (j, view) in state.views_scratch.iter().enumerate() {
+                    entries.push(wgpu::BindGroupEntry { binding: 2 + 2 * j as u32, resource: wgpu::BindingResource::TextureView(view) });
+                    entries.push(wgpu::BindGroupEntry { binding: 3 + 2 * j as u32, resource: wgpu::BindingResource::Sampler(&pipeline.sampler) });
+                }
+                let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gpui-webgl"),
+                    layout: &pipeline.layout,
+                    entries: &entries,
+                });
+                let idx = bound.groups.len();
+                bound.groups.push((state.views_scratch.clone(), group));
+                idx
+            };
+            let mut offsets = [0u32; 2];
+            let mut m = 0;
+            for stage in 0..2 {
+                if sizes[stage] > 0 {
+                    offsets[m] = k as u32 * steps[stage];
+                    m += 1;
                 }
             }
-            for (j, view) in views.iter().enumerate() {
-                entries.push(wgpu::BindGroupEntry { binding: 2 + 2 * j as u32, resource: wgpu::BindingResource::TextureView(view) });
-                entries.push(wgpu::BindGroupEntry { binding: 3 + 2 * j as u32, resource: wgpu::BindingResource::Sampler(&pipeline.sampler) });
-            }
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("gpui-webgl"), layout: &pipeline.layout, entries: &entries });
-            groups.push(group.clone());
-            bound.groups[k].insert(0, (views, group));
-            bound.groups[k].truncate(kept);
+            draw_bindings.push((group_idx, offsets));
         }
         if let Some(vertices) = &data.vertices {
+            let bytes = as_bytes(&vertices.data);
             let buffer = state.dynamic.entry(i).or_insert_with(|| {
-                device.create_buffer(&wgpu::BufferDescriptor {
+                ctx.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("gpui-webgl vertices"),
-                    size: std::mem::size_of_val(vertices.as_slice()) as u64,
+                    size: bytes.len() as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 })
             });
-            queue.write_buffer(buffer, 0, as_bytes(vertices));
+            write_staged(ctx, buffer, bytes);
         }
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(&p.name),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &out.view,
@@ -507,10 +541,10 @@ fn draw(
         if let Some((buffer, _)) = &pipeline.indices {
             pass.set_index_buffer(buffer.slice(..), wgpu::IndexFormat::Uint32);
         }
-        for (d, group) in data.draws.iter().zip(&groups) {
+        for (d, (group_idx, offsets)) in data.draws.iter().zip(&draw_bindings) {
             let variant = &pipeline.variants.iter().find(|(b, _)| *b == d.blend).context("no pipeline")?.1;
             pass.set_pipeline(variant);
-            pass.set_bind_group(0, group, &[]);
+            pass.set_bind_group(0, &bound.groups[*group_idx].1, &offsets[..n_offsets]);
             let [x, y, width, height] = d.rect(data.size);
             pass.set_viewport(x, y, width, height, 0., 1.);
             let k = d.constant as f64;
@@ -520,6 +554,10 @@ fn draw(
                 Some((_, count)) => pass.draw_indexed(0..*count, 0, instances),
                 None => pass.draw(0..p.vertices as u32, instances),
             }
+        }
+        drop(pass);
+        if bound.groups.len() > max_groups {
+            bound.groups.drain(..bound.groups.len() - max_groups);
         }
     }
     Ok(())
@@ -540,11 +578,24 @@ pub(super) mod tests {
 
     impl Wgpu {
         /// Records a frame with these surfaces in it.
-        fn record(&self, frames: &[Arc<Snapshot>]) -> wgpu::CommandEncoder {
+        fn record(
+            &self,
+            frames: &[Arc<Snapshot>],
+            belt: &mut wgpu::util::StagingBelt,
+            submitted: &Arc<gpui_renderer_wgpu::FrameSubmitted>,
+        ) -> wgpu::CommandEncoder {
             let mut encoder = self.device.create_command_encoder(&Default::default());
             for f in frames {
-                Frame(f.clone()).encode(&self.device, &self.queue, &mut encoder).unwrap();
+                let mut ctx = gpui_renderer_wgpu::WgpuSurfaceContext {
+                    device: &self.device,
+                    queue: &self.queue,
+                    encoder: &mut encoder,
+                    staging_belt: belt,
+                    submitted,
+                };
+                Frame(f.clone()).encode(&mut ctx).unwrap();
             }
+            belt.finish();
             encoder
         }
     }
@@ -559,12 +610,19 @@ pub(super) mod tests {
         }
 
         fn draw(&self, frames: &[Arc<Snapshot>]) -> Vec<wgpu::Texture> {
-            self.queue.submit([self.record(frames).finish()]);
+            let mut belt = wgpu::util::StagingBelt::new(self.device.clone(), 64 * 1024);
+            let (submitted, guard) = gpui_renderer_wgpu::FrameSubmitted::new();
+            let encoder = self.record(frames, &mut belt, &submitted);
+            guard.mark_submitted();
+            self.queue.submit([encoder.finish()]);
+            belt.recall();
             frames.iter().map(|f| surface_output(&f.surface)).collect()
         }
 
         fn abandon(&self, frames: &[Arc<Snapshot>]) -> bool {
-            drop(self.record(frames));
+            let mut belt = wgpu::util::StagingBelt::new(self.device.clone(), 64 * 1024);
+            let (submitted, _guard) = gpui_renderer_wgpu::FrameSubmitted::new();
+            drop(self.record(frames, &mut belt, &submitted));
             true
         }
 
@@ -628,8 +686,14 @@ pub(super) mod tests {
     fn run_on(device: &wgpu::Device, queue: &wgpu::Queue, surface: &crate::Surface, size: [u32; 2], frame: crate::FrameData) -> Vec<[u8; 4]> {
         let snapshot = surface.snapshot(size, frame).unwrap();
         let mut encoder = device.create_command_encoder(&Default::default());
-        Frame(snapshot).encode(device, queue, &mut encoder).unwrap();
+        let mut belt = wgpu::util::StagingBelt::new(device.clone(), 64 * 1024);
+        let (submitted, guard) = gpui_renderer_wgpu::FrameSubmitted::new();
+        let mut ctx = gpui_renderer_wgpu::WgpuSurfaceContext { device, queue, encoder: &mut encoder, staging_belt: &mut belt, submitted: &submitted };
+        Frame(snapshot).encode(&mut ctx).unwrap();
+        belt.finish();
+        guard.mark_submitted();
         queue.submit([encoder.finish()]);
+        belt.recall();
         read(device, queue, &surface_output(surface))
     }
 
@@ -682,19 +746,24 @@ pub(super) mod tests {
     }
 
     /// Records and submits `frame`, waits for it, and returns what recording it made.
-    fn made_by(device: &wgpu::Device, queue: &wgpu::Queue, frame: &Arc<Snapshot>) -> [isize; 4] {
+    fn made_by(device: &wgpu::Device, queue: &wgpu::Queue, belt: &mut wgpu::util::StagingBelt, frame: &Arc<Snapshot>) -> [isize; 4] {
         let mut encoder = device.create_command_encoder(&Default::default());
         // Nothing the surface lets go of for this frame may go before it's counted.
         let kept = frame.surface.state.lock().unwrap().get(NAME).and_then(|s| s.downcast_ref::<State>()).map(|state| {
-            let groups: Vec<_> = state.bound.iter().flat_map(|b| b.groups.iter().flatten().map(|(_, group)| group.clone())).collect();
+            let groups: Vec<_> = state.bound.iter().flat_map(|b| b.groups.iter().map(|(_, group)| group.clone())).collect();
             (groups, state.canvas.targets.clone())
         });
         let before = held(device);
-        let shown = Frame(frame.clone()).encode(device, queue, &mut encoder).unwrap();
+        let (submitted, guard) = gpui_renderer_wgpu::FrameSubmitted::new();
+        let mut ctx = gpui_renderer_wgpu::WgpuSurfaceContext { device, queue, encoder: &mut encoder, staging_belt: belt, submitted: &submitted };
+        let shown = Frame(frame.clone()).encode(&mut ctx).unwrap();
+        belt.finish();
         let after = held(device);
         drop((kept, shown));
+        guard.mark_submitted();
         queue.submit([encoder.finish()]);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        belt.recall();
         std::array::from_fn(|i| after[i] - before[i])
     }
 
@@ -705,20 +774,21 @@ pub(super) mod tests {
         for (surface, paint) in [(plasma_canvas(), plasma_frame as Paint), (trails_canvas(), trails_frame as Paint)] {
             // Its own device, as others' tests would count.
             let (device, queue) = new_device();
+            let mut belt = wgpu::util::StagingBelt::new(device.clone(), 64 * 1024);
             for step in 0..4 {
-                made_by(&device, &queue, &paint(&surface, SIZE, step as f32));
+                made_by(&device, &queue, &mut belt, &paint(&surface, SIZE, step as f32));
             }
             let settled = held(&device);
             for step in 4..8 {
-                // The time is in one pass's uniforms: one buffer takes them to the GPU.
-                assert_eq!(made_by(&device, &queue, &paint(&surface, SIZE, step as f32)), [1, 0, 0, 0]);
+                // Shared StagingBelt reuses chunks once recalled: zero new buffers per frame.
+                assert_eq!(made_by(&device, &queue, &mut belt, &paint(&surface, SIZE, step as f32)), [0, 0, 0, 0]);
             }
             // Resized over and over, then back: it keeps what it needs at its size, no more.
             for step in 0..40 {
-                made_by(&device, &queue, &paint(&surface, [SIZE[0] + step, SIZE[1]], 8.));
+                made_by(&device, &queue, &mut belt, &paint(&surface, [SIZE[0] + step, SIZE[1]], 8.));
             }
             for step in 0..4 {
-                made_by(&device, &queue, &paint(&surface, SIZE, step as f32));
+                made_by(&device, &queue, &mut belt, &paint(&surface, SIZE, step as f32));
             }
             assert_eq!(held(&device), settled);
         }
@@ -728,18 +798,19 @@ pub(super) mod tests {
     fn passes_left_out_let_go_of_what_they_bound() {
         use crate::backend::tests::{covered_canvas, covered_frame};
         let (device, queue) = new_device();
+        let mut belt = wgpu::util::StagingBelt::new(device.clone(), 64 * 1024);
         let surface = covered_canvas();
         let cover = Arc::new(image::RgbaImage::new(1, 1));
-        let paint = |cover| {
+        let paint = |belt: &mut wgpu::util::StagingBelt, cover| {
             for _ in 0..3 {
-                made_by(&device, &queue, &covered_frame(&surface, [255; 4], cover));
+                made_by(&device, &queue, belt, &covered_frame(&surface, [255; 4], cover));
             }
         };
-        paint(Some(&cover));
+        paint(&mut belt, Some(&cover));
         let covered = held(&device);
-        paint(None);
+        paint(&mut belt, None);
         assert_ne!(held(&device), covered);
-        paint(Some(&cover));
+        paint(&mut belt, Some(&cover));
         assert_eq!(held(&device), covered);
     }
 
@@ -830,6 +901,21 @@ void main() {
             shown
         });
         assert!(whole == broken, "a frame GPUI gave up on left its mark");
+    }
+
+    #[test]
+    fn multiple_draws_share_one_bind_group_with_dynamic_offsets() {
+        let effect = Effect::fragment("precision mediump float;\nuniform vec4 u_colour;\nvoid main() { gl_FragColor = u_colour; }").unwrap();
+        let colour = effect.slot("u_colour").unwrap();
+        let surface = effect.surface();
+        let draws = (0..5).map(|k| crate::Draw::new().set(colour, &[k as f32 / 5., 0., 0., 1.]));
+        let snapshot = surface.snapshot([4, 4], effect.frame().draws("main", draws).unwrap()).unwrap();
+        let (device, queue) = new_device();
+        let mut belt = wgpu::util::StagingBelt::new(device.clone(), 64 * 1024);
+        made_by(&device, &queue, &mut belt, &snapshot);
+        let map = surface.state.lock().unwrap();
+        let state = map[NAME].downcast_ref::<State>().unwrap();
+        assert_eq!(state.bound[0].groups.len(), 1);
     }
 
     #[track_caller]

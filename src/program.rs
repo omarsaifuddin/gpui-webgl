@@ -135,6 +135,7 @@ pub struct Program {
     pub fragment: StageCode,
     /// Vertex inputs, by location.
     pub inputs: Vec<VertexInput>,
+    samplers: Vec<String>,
 }
 
 impl Program {
@@ -174,18 +175,15 @@ impl Program {
 
     fn new(vertex: StageCode, fragment: StageCode) -> Result<Self> {
         let inputs = vertex_inputs(&vertex)?;
-        let program = Self { vertex, fragment, inputs };
-        for (i, (index, name)) in program.sampler_list().iter().enumerate() {
-            ensure!(*index as usize == i, "textures must take bindings 2, 4, 6 … without gaps (at {name})");
-        }
-        Ok(program)
-    }
-
-    fn sampler_list(&self) -> Vec<(u32, String)> {
-        let mut all: Vec<(u32, String)> = self.vertex.samplers.iter().chain(&self.fragment.samplers).cloned().collect();
+        let mut all: Vec<(u32, String)> = vertex.samplers.iter().chain(&fragment.samplers).cloned().collect();
         all.sort();
         all.dedup();
-        all
+        let mut samplers = Vec::with_capacity(all.len());
+        for (i, (index, name)) in all.into_iter().enumerate() {
+            ensure!(index as usize == i, "textures must take bindings 2, 4, 6 … without gaps (at {name})");
+            samplers.push(name);
+        }
+        Ok(Self { vertex, fragment, inputs, samplers })
     }
 
     /// Leaves out the check naga adds to every loop to end one that doesn't, which on some GPUs
@@ -204,8 +202,8 @@ impl Program {
 
     /// Every sampler the program reads, by name, in index order (texture i at binding
     /// 2 + 2i), from either stage.
-    pub fn samplers(&self) -> Vec<String> {
-        self.sampler_list().into_iter().map(|(_, n)| n).collect()
+    pub fn samplers(&self) -> &[String] {
+        &self.samplers
     }
 
     /// Both stages.
