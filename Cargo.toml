@@ -13,7 +13,7 @@ categories = ["graphics", "gui", "rendering"]
 anyhow = "1"
 naga = { version = "31", features = ["glsl-in", "wgsl-in"] }
 # GPUI with GPU surfaces (Window::paint_gpu_surface): the paint-surface branch.
-gpui = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2" }
+gpui = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "831d8a5e" }
 image = { version = "0.25", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -28,24 +28,24 @@ naga = { version = "31", features = ["hlsl-out"] }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
-gpui_renderer_wgpu = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2" }
+gpui_renderer_wgpu = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "831d8a5e" }
 wgpu = { version = "31", default-features = false, features = ["naga-ir"] }
 
 [dev-dependencies]
-gpui = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2", features = ["test-support"] }
-gpui_platform = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2" }
+gpui = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "831d8a5e", features = ["test-support"] }
+gpui_platform = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "831d8a5e" }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 # The renderer's headless path, to test the surface through GPUI's own frame.
-gpui_renderer_d3d11 = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2", features = ["test-support"] }
+gpui_renderer_d3d11 = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "831d8a5e", features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # The same for Metal.
-gpui_platform = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2", features = ["test-support"] }
+gpui_platform = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "831d8a5e", features = ["test-support"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dev-dependencies]
 # The same for wgpu, and its counts of what a device holds, to test what a frame makes.
-gpui_renderer_wgpu = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2", features = ["test-support"] }
+gpui_renderer_wgpu = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "831d8a5e", features = ["test-support"] }
 wgpu = { version = "31", default-features = false, features = ["counters"] }
 
 [[example]]
@@ -53,9 +53,3 @@ name = "plasma"
 
 [[example]]
 name = "trails"
-
-[patch."https://github.com/omarsaifuddin/gpui-paint-surface"]
-gpui = { path = "../gpui-paint-surface/crates/gpui" }
-gpui_platform = { path = "../gpui-paint-surface/crates/gpui_platform" }
-gpui_renderer_d3d11 = { path = "../gpui-paint-surface/crates/gpui_renderer_d3d11" }
-gpui_renderer_wgpu = { path = "../gpui-paint-surface/crates/gpui_renderer_wgpu" }
