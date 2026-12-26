@@ -65,21 +65,36 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Install Mesa Vulkan on Windows
         if: runner.os == 'Windows'
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
           install: mingw-w64-ucrt-x86_64-mesa
-      - name: Select Mesa software Vulkan on Windows
+      - name: Register Mesa Lavapipe on Windows
         if: runner.os == 'Windows'
-        shell: msys2 {0}
+        shell: pwsh
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
         run: |
-          set -euo pipefail
-          icd=/ucrt64/share/vulkan/icd.d/lvp_icd.x86_64.json
-          test -f "$icd"
-          test -f /ucrt64/bin/vulkan-1.dll
-          test -f /ucrt64/bin/vulkan_lvp.dll
-          cygpath -w /ucrt64/bin >> "$GITHUB_PATH"
-          printf 'VK_DRIVER_FILES=%s\nGPUI_WEBGL_REQUIRE_LAVAPIPE=1\n' \
-            "$(cygpath -w "$icd")" >> "$GITHUB_ENV"
+          $ucrt = Join-Path $env:MSYS2_ROOT 'ucrt64'
+          $bin = Join-Path $ucrt 'bin'
+          Get-Item "$bin\vulkan-1.dll"
+          $icdName = 'lvp_icd.x86_64.json'
+          $manifest = Get-Content -Raw "$ucrt\share\vulkan\icd.d\$icdName" | ConvertFrom-Json
+          $manifest.ICD.library_path = (Get-Item "$bin\vulkan_lvp.dll").FullName
+          $icd = Join-Path $env:RUNNER_TEMP $icdName
+          $manifest | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8NoBOM $icd
+
+          # Hosted Windows runners are elevated, so Vulkan ignores VK_DRIVER_FILES.
+          reg.exe add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$icd" /t REG_DWORD /d 0 /f
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin >> $env:GITHUB_PATH
+          "VK_LOADER_DRIVERS_SELECT=$icdName" >> $env:GITHUB_ENV
+          "GPUI_WEBGL_REQUIRE_LAVAPIPE=1" >> $env:GITHUB_ENV
+      - name: Verify Windows Lavapipe with a wgpu draw
+        if: runner.os == 'Windows'
+        env:
+          VK_LOADER_DEBUG: error,warn,driver
+        run: cargo test --locked --lib backend::wgpu::tests::wgsl_effects_draw_too -- --exact --nocapture
       - name: Run unit, renderer and documentation tests
         run: cargo test --locked
