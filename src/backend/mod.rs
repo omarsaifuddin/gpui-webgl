@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 
 use crate::{
     Effect, Read, Snapshot,
-    effect::{PassFrame, Pin, Texels},
+    effect::{PackedFrame, Pin, Texels},
 };
 
 #[cfg(target_os = "windows")]
@@ -118,11 +118,13 @@ impl<T> Default for Canvas<T> {
 
 impl<T> Canvas<T> {
     /// Whether `snapshot` draws the same as the last frame, without modifying state.
+    #[cfg(target_os = "windows")]
     pub fn is_unchanged(&self, snapshot: &Arc<Snapshot>) -> bool {
         let Some(last) = &self.last else {
             return false;
         };
-        if std::ptr::eq(last.snapshot.as_ptr(), Arc::as_ptr(snapshot)) {
+        // Replaying the same snapshot can still read a newer frame of another surface.
+        if snapshot.images.is_empty() && std::ptr::eq(last.snapshot.as_ptr(), Arc::as_ptr(snapshot)) {
             return true;
         }
         last.same(&Drawn::new(snapshot))
@@ -137,8 +139,8 @@ impl<T> Canvas<T> {
             self.last = Some(now);
             return None;
         }
-        self.targets.resize_with(snapshot.passes.len(), Default::default);
-        for (targets, pass) in self.targets.iter_mut().zip(snapshot.passes.iter()) {
+        self.targets.resize_with(snapshot.packed.passes.len(), Default::default);
+        for (targets, pass) in self.targets.iter_mut().zip(snapshot.packed.passes.iter()) {
             if !pass.drawn {
                 *targets = Default::default();
             }
@@ -218,7 +220,7 @@ pub(crate) struct Drawn {
     snapshot: Weak<Snapshot>,
     /// `None` if a pass keeps what it draws: each frame then goes on from the last, however
     /// alike they are, and only the very same one, presented again, is drawn already.
-    passes: Option<Arc<Vec<PassFrame>>>,
+    packed: Option<Arc<PackedFrame>>,
     /// Each image's texels and their stamp, or which frame a surface's output held.
     images: Vec<(Option<Texels>, u64)>,
     /// These keep other images from turning up at the texels' addresses.
@@ -239,11 +241,11 @@ impl Drawn {
                 }
             });
         }
-        Self { snapshot: Arc::downgrade(snapshot), passes: (!keeps).then(|| snapshot.passes.clone()), images, _pins: pins }
+        Self { snapshot: Arc::downgrade(snapshot), packed: (!keeps).then(|| snapshot.packed.clone()), images, _pins: pins }
     }
 
     fn same(&self, next: &Self) -> bool {
-        self.images == next.images && (self.snapshot.ptr_eq(&next.snapshot) || self.passes.is_some() && self.passes == next.passes)
+        self.images == next.images && (self.snapshot.ptr_eq(&next.snapshot) || self.packed.is_some() && self.packed == next.packed)
     }
 }
 

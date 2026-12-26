@@ -21,11 +21,16 @@ void main() {
 let surface = effect.surface();
 
 // In a view's render:
-gpui_webgl::effect_canvas(surface.clone(), move |effect, window| {
-    window.request_animation_frame();
-    effect.frame().values(&[("u_time", &[start.elapsed().as_secs_f32()])])
-})
-.size_full()
+surface
+    .canvas(move |ctx, window, _| {
+        window.request_animation_frame();
+        ctx.frame().values(&[
+            ("u_time", &[start.elapsed().as_secs_f32()]),
+            ("u_size", &ctx.size_f32()),
+        ])
+    })
+    .alpha_mode(gpui::AlphaMode::Opaque)
+    .size_full()
 ```
 
 `cargo run --example plasma` and `cargo run --example trails` show a single pass and a
@@ -41,8 +46,8 @@ depends on the GPUI branch that adds it:
 ```toml
 [dependencies]
 gpui-webgl = { git = "https://github.com/omarsaifuddin/gpui-webgl" }
-gpui = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2" }
-gpui_platform = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "4d59d1c2" }
+gpui = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "f5a7c799" }
+gpui_platform = { git = "https://github.com/omarsaifuddin/gpui-paint-surface", rev = "f5a7c799" }
 ```
 
 On macOS, GPUI compiles its own Metal shaders with Xcode's `metal` tool; without Xcode, turn on
@@ -69,13 +74,18 @@ the repository's `rust-toolchain.toml` selects 1.100.0 for builds and tests.
   instancing, indices and topology. The last pass is what's
   painted. Building an effect checks that it all fits: every sampler bound, inputs that exist,
   streams that match the vertex shader, uniforms shared by name that agree on their shape.
-- **[`Surface`]**: one canvas of an effect; any number of surfaces share the effect's compiled
-  pipelines, and the targets of passes no later frame reads. Paint each surface at most once a
-  frame. It draws only when its frame has changed: presenting the window again costs it
-  nothing, and feedback moves on once per frame you paint.
-- **[`FrameData`]** and **[`Snapshot`]**: a frame's uniforms (by name, or by a [`Slot`]
-  resolved once), replaced vertex data, instance counts and images. Painting snapshots the
-  frame (uniforms packed into each stage's block) so GPUI can replay it with the scene.
+- **[`Surface`]** and **[`EffectCanvas`]**: one canvas of an effect; any number of surfaces
+  share the effect's compiled pipelines, and the targets of passes no later frame reads. Paint
+  each surface at most once a frame via `surface.canvas(...)` (which passes snapped physical
+  target pixels and layout bounds to your closure, and forwards GPUI styles like `.rounded(...)`,
+  `.opacity(...)`, and `.alpha_mode(...)`), `effect_canvas`, or `Surface::paint_frame` /
+  `paint_frame_with`. It draws only when its frame has changed: presenting the window again
+  costs it nothing, and feedback moves on once per frame you paint.
+- **[`FrameData`]** and **[`Snapshot`]** hold uniforms, images, instance counts and replacement
+  vertex or instance streams. Set uniforms and images by name, or resolve a [`Slot`] with
+  `Effect::slot` and an [`ImageSlot`] with `Effect::image_slot` once, then call `FrameData::set`
+  and `FrameData::set_image`. Use `stream_vertices` to update any stream up to its original
+  capacity. Painting packs the frame so GPUI can replay it with the scene.
 - **[`Draw`]**: a pass drawn several times a frame (`FrameData::draws`), each draw with its
   own viewport (which may reach past the target), uniforms, images and blend; none clears
   the target only.
@@ -147,7 +157,11 @@ uniforms and blends, flipped and shared uploads, and surfaces reading each other
 examples are held to what their shaders say, worked out on the CPU, and random effects to a
 model, through frames presented again, painted again, resized, and dropped. The Metal backend
 has the same tests; at the time of writing they've been type-checked for macOS but not yet run
-on a Mac. `cargo test` runs whichever apply to the platform.
+on a Mac. `cargo test` runs whichever apply to the platform. The [CI workflow](.github/workflows/ci.yml)
+checks Windows, Linux and macOS on pull requests and pushes to `main`. Linux uses Mesa's
+Lavapipe Vulkan driver. Hosted macOS compiles the Metal shaders and reports skipped rendering
+in the job summary if the runner has no Metal device. To require GPU execution, dispatch the
+workflow from `main` with `metal_hardware` enabled and a Mac runner labelled `gpui-metal`.
 
 GPUI's side (surfaces drawn like images, passes run in the renderer's own frame) is tested
 in the GPUI branch, on each renderer.
@@ -159,9 +173,11 @@ GPL-3.0-or-later. See [LICENSE](LICENSE).
 [`Program`]: src/program.rs
 [`Effect`]: src/effect.rs
 [`Surface`]: src/effect.rs
+[`EffectCanvas`]: src/element.rs
 [`FrameData`]: src/effect.rs
 [`Snapshot`]: src/effect.rs
 [`Slot`]: src/effect.rs
+[`ImageSlot`]: src/effect.rs
 [`Draw`]: src/effect.rs
 [`Image`]: src/effect.rs
 [`Shader`]: src/shader.rs

@@ -4,8 +4,8 @@
 
 use std::{sync::Arc, time::Instant};
 
-use gpui::{App, AppContext as _, Context, IntoElement, Render, Styled as _, Window, WindowOptions, div, prelude::*};
-use gpui_webgl::{Effect, FrameData, Surface, effect_canvas};
+use gpui::{AlphaMode, App, AppContext as _, Context, IntoElement, Render, Styled as _, Window, WindowOptions, div, prelude::*};
+use gpui_webgl::{Effect, FrameData, Surface};
 
 pub const PLASMA: &str = "precision mediump float;
 uniform float u_time;
@@ -33,12 +33,13 @@ impl Render for Plasma {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let start = self.start;
         div().size_full().child(
-            effect_canvas(self.surface.clone(), move |effect, window| {
-                window.request_animation_frame();
-                let size = window.viewport_size();
-                frame(effect, start.elapsed().as_secs_f32(), [size.width.into(), size.height.into()])
-            })
-            .size_full(),
+            self.surface
+                .canvas(move |ctx, window, _| {
+                    window.request_animation_frame();
+                    frame(ctx.effect(), start.elapsed().as_secs_f32(), ctx.size_f32())
+                })
+                .alpha_mode(AlphaMode::Opaque)
+                .size_full(),
         )
     }
 }

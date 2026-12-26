@@ -106,9 +106,11 @@ on_every_backend! {
     whatever_a_frame_changes_is_drawn,
     a_new_picture_is_never_taken_for_the_last_one,
     texels_read_in_two_ways_are_two_pictures,
+    multi_draws_share_image_slots_and_override_one_sampler,
     a_canvas_reading_another_is_drawn_again_when_that_one_is,
     passes_nothing_reads_are_left_out,
     a_persistent_pass_nobody_reads_back_takes_one_texture,
+    dynamic_streams_replace_instances_and_partial_vertices,
     frames_gpui_drops_are_drawn_later,
     frames_gpui_drops_are_not_read,
     random_effects_match_a_model,
@@ -447,6 +449,38 @@ fn texels_read_in_two_ways_are_two_pictures<G: Gpu>(gpu: &G) {
     assert_eq!(red(show(Image::float(1, 2, 1, values, 1).unwrap())), [0, 0, 255, 255]);
 }
 
+fn multi_draws_share_image_slots_and_override_one_sampler<G: Gpu>(gpu: &G) {
+    let shader = "precision mediump float;
+uniform sampler2D u_a;
+uniform sampler2D u_b;
+uniform float weight;
+varying vec2 v_uv;
+void main() { gl_FragColor = mix(texture2D(u_a, v_uv), texture2D(u_b, v_uv), weight); }";
+    let pass = Pass::new(Program::fragment(shader).unwrap())
+        .input("u_a", Input::image("base"))
+        .input("u_b", Input::image("base"));
+    let effect = Effect::new().pass("mix", pass).build().unwrap();
+    let slot = effect.image_slot("base").unwrap();
+    assert!(effect.image_slot("u_a").is_none());
+    let solid = |rgba| Image::rgba(Arc::new(RgbaImage::from_pixel(1, 1, Rgba(rgba))), 1);
+    let red = solid([255, 0, 0, 255]);
+    let blue = solid([0, 0, 255, 255]);
+    let draw = |x, weight| Draw::new().viewport([x, 0., 2., 2.]).values(&[("weight", &[weight])]);
+    let frame = effect.frame()
+        .image("base", blue.clone())
+        .set_image(slot, red.clone())
+        .draws("mix", [
+            draw(0., 1.),
+            draw(2., 0.5).image("u_b", red).image("u_b", blue),
+        ]).unwrap();
+    let pixels = gpu.picture(&effect.surface().snapshot([4, 2], frame).unwrap());
+    assert_eq!(pixels.len(), 8);
+    for row in pixels.as_chunks::<4>().0 {
+        assert_all(&row[..2], [255, 0, 0, 255]);
+        assert_all(&row[2..], [128, 0, 128, 255]);
+    }
+}
+
 fn a_canvas_reading_another_is_drawn_again_when_that_one_is<G: Gpu>(gpu: &G) {
     let (source, effect) = (plasma_canvas(), show_effect());
     let reader = effect.surface();
@@ -504,6 +538,43 @@ fn a_persistent_pass_nobody_reads_back_takes_one_texture<G: Gpu>(gpu: &G) {
         assert_all(&gpu.picture(&frame(size)), [want; 4]);
         assert_eq!(gpu.textures(&surface).len(), 1);
     }
+}
+
+fn dynamic_streams_replace_instances_and_partial_vertices<G: Gpu>(gpu: &G) {
+    // Stream 0: static quad; stream 1: dynamic per-instance shades (capacity 4).
+    let vs = "attribute vec2 position;
+attribute float shade;
+varying float v_shade;
+void main() { v_shade = shade; gl_Position = vec4(position, 0.0, 1.0); }";
+    let fs = "precision mediump float;
+varying float v_shade;
+void main() { gl_FragColor = vec4(v_shade, 0.0, 0.0, 1.0); }";
+    let pass = Pass::new(Program::glsl(vs, fs).unwrap())
+        .geometry(vec![Stream::quad(), Stream { widths: vec![1], data: vec![0.; 4], per_instance: true }])
+        .format(Format::Rgba16Float)
+        .blend(Blend::Additive);
+    let instanced = Effect::new().pass("sum", pass).build().unwrap();
+    let surface = instanced.surface();
+    // First 2 instances (0.25 + 0.5 = 0.75 -> 191), then 3 instances (3 * 0.2 = 0.6 -> 153) in the same buffer.
+    let two = surface.snapshot([2, 2], instanced.frame().stream_vertices("sum", 1, vec![0.25, 0.5]).unwrap()).unwrap();
+    assert_all(&gpu.picture(&two), [191, 0, 0, 255]);
+    let three = surface.snapshot([2, 2], instanced.frame().stream_vertices("sum", 1, vec![0.2, 0.2, 0.2]).unwrap()).unwrap();
+    assert_all(&gpu.picture(&three), [153, 0, 0, 255]);
+
+    // Partial per-vertex stream: capacity for 2 triangles (6 vertices), drawing 1 triangle first, then 2.
+    let mesh_vs = "attribute vec2 position;\nvoid main() { gl_Position = vec4(position, 0.0, 1.0); }";
+    let mesh_fs = "precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0); }";
+    let mesh_pass = Pass::new(Program::glsl(mesh_vs, mesh_fs).unwrap())
+        .geometry(vec![Stream { widths: vec![2], data: vec![0.; 12], per_instance: false }])
+        .topology(crate::Topology::TriangleList);
+    let mesh = Effect::new().pass("mesh", mesh_pass).build().unwrap();
+    let mesh_surface = mesh.surface();
+    let left_tri = vec![-1., -1., 0., -1., -1., 1.];
+    let both_tris = vec![-1., -1., 0., -1., -1., 1., 0., -1., 1., -1., 1., 1.];
+    let one_tri = gpu.picture(&mesh_surface.snapshot([4, 4], mesh.frame().vertices("mesh", left_tri).unwrap()).unwrap());
+    assert!(close(one_tri[12], [255; 4], 2) && close(one_tri[15], [0; 4], 2));
+    let two_tris = gpu.picture(&mesh_surface.snapshot([4, 4], mesh.frame().vertices("mesh", both_tris).unwrap()).unwrap());
+    assert!(close(two_tris[12], [255; 4], 2) && close(two_tris[15], [255; 4], 2));
 }
 
 fn frames_gpui_drops_are_drawn_later<G: Gpu>(gpu: &G) {
@@ -574,7 +645,7 @@ fn shared_targets_go_with_the_last_canvas_of_their_size() {
             // A new size each time, and half of it.
             let frame = trails_frame(surface, [SIZE[0] + 2 * step, SIZE[1]], 0.);
             let now = canvas.changed(&frame).unwrap();
-            for (i, pass) in frame.passes.iter().enumerate() {
+            for (i, pass) in frame.packed.passes.iter().enumerate() {
                 let make = || {
                     made += 1;
                     Ok(made)
@@ -686,7 +757,7 @@ fn draw_model(canvases: &mut [Model], surfaces: &[Surface], at: usize, snapshot:
     let mut now: Vec<([u32; 2], [f32; 4])> = Vec::new();
     // Only a pass that nothing reads, now or later, can be left out of a frame.
     let outlasts = |i: usize| i + 1 == effect.passes.len() || effect.passes[i].pass.clear.is_none() || effect.passes.iter().any(|p| p.reads.contains(&Read::Previous(i)));
-    for (i, (p, data)) in effect.passes.iter().zip(snapshot.passes.iter()).enumerate() {
+    for (i, (p, data)) in effect.passes.iter().zip(snapshot.packed.passes.iter()).enumerate() {
         assert!(data.drawn || !outlasts(i), "pass {i} was left out, but outlasts the frame");
         let mut colour = match (p.pass.clear, before.get(i)) {
             (Some(clear), _) => clear,
@@ -694,8 +765,8 @@ fn draw_model(canvases: &mut [Model], surfaces: &[Surface], at: usize, snapshot:
             _ => [0.; 4],
         };
         for d in &data.draws {
-            let mut out: [f32; 4] = std::array::from_fn(|c| f32::from_bits(d.blocks[1][c]));
-            for ((read, image), share) in p.reads.iter().zip(&d.images).zip([0.5, 0.25]) {
+            let mut out: [f32; 4] = std::array::from_fn(|c| f32::from_bits(snapshot.block(d, 1)[c]));
+            for ((read, image), share) in p.reads.iter().zip(snapshot.reads(d)).zip([0.5, 0.25]) {
                 let input = match (image, read) {
                     (Some(image), _) => match &snapshot.images[*image].data {
                         ImageData::Rgba8 { pixels, .. } => pixels.get_pixel(0, 0).0.map(|c| c as f32 / 255.),
@@ -703,7 +774,7 @@ fn draw_model(canvases: &mut [Model], surfaces: &[Surface], at: usize, snapshot:
                         ImageData::Float { .. } => unreachable!(),
                     },
                     (None, Read::Pass(k)) => {
-                        assert!(snapshot.passes[*k].drawn, "pass {k} was left out, but pass {i} reads it");
+                        assert!(snapshot.packed.passes[*k].drawn, "pass {k} was left out, but pass {i} reads it");
                         now[*k].1
                     }
                     (None, Read::Previous(k)) => before.get(*k).map_or([0.; 4], |p| p.1),
@@ -790,7 +861,7 @@ fn random_frame(dice: &mut Dice, effect: &Arc<Effect>, pictures: &[Arc<RgbaImage
                 if dice.chance(40) {
                     let canvas = !canvases.is_empty() && dice.chance(50);
                     let image = if canvas { Image::surface(&canvases[dice.below(canvases.len())]) } else { picture(dice) };
-                    draw = draw.image(&sampler, image);
+                    draw = draw.image(sampler, image);
                 }
             }
             draws.push(draw);

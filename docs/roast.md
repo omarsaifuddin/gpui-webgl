@@ -1,5 +1,7 @@
 # Performance Review & Optimization Notes
 
+> **Status update:** Most items in this initial performance review were implemented in `gpui-webgl` (`3f5e059` + follow-up pass) and `../gpui-paint-surface` (`831d8a5e`). See [`docs/findings.md`](findings.md) for the current audit of remaining correctness, safety, and architectural items.
+
 Notes from reviewing `gpui-webgl` and the GPU surface integration in `../gpui-paint-surface` (`gpui`, `gpui_renderer_d3d11`, `gpui_renderer_wgpu`, and `gpui_platform_apple`).
 
 ---

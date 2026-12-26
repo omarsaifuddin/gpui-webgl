@@ -16,7 +16,8 @@ comments and the shading alone:
 4. Loose `uniform`s go into one block per stage, `Params`, at binding 0 (vertex) or 1
    (fragment). Members keep their names, so the body reads them unchanged.
 5. Each `sampler2D` becomes a texture at binding 2 + 2*i* and a sampler at 3 + 2*i*, the
-   fragment shader's numbered after the vertex shader's, and `texture2D(s, …)` reads
+   fragment shader's numbered after the vertex shader's (sharing one binding when both
+   stages declare the same name), and `texture2D(s, …)` reads
    `texture(sampler2D(s, s_sampler), …)`. In a vertex shader, which has no derivatives to
    pick a mip with, it's `textureLod(…, 0.0)`.
 6. `gl_FragColor` becomes an output at location 0.
@@ -53,8 +54,9 @@ each sampler to a pass's target or an image.
 1. `Surface::paint_frame` asks GPUI for the bounds' size in device pixels as GPUI will snap
    them (`Window::snapped_size`), so a texture maps one texel to one pixel at fractional
    scales too.
-2. It **snapshots** the frame: each pass's uniform blocks packed, its target size worked out,
-   replaced vertex data and images taken along. A pass that nothing reads in this frame, say
+2. It **snapshots** the frame. Draws refer to ranges in two shared arrays of packed uniform
+   words and sampler inputs. The snapshot takes ownership of replacement vertex data.
+   A pass that nothing reads in this frame, say
    because the draws that would have were given images instead, is left out. A snapshot is
    immutable, so GPUI can draw it again when it replays the scene.
 3. It looks at `Window::gpu_context()` and wraps the snapshot in the matching GPUI surface
@@ -66,7 +68,9 @@ each sampler to a pass's target or an image.
    in a clean device context state of its own; wgpu: recorded into GPUI's frame encoder).
    The pass draws the effect's passes into their targets, unless the surface already shows
    this frame, and returns the last one.
-6. The renderer composites that texture where it was painted, in order with everything else.
+6. The renderer composites that texture in paint order using premultiplied blending.
+   It applies opacity and corner coverage to both colour and alpha, preserving additive
+   colour even where a premultiplied surface has zero alpha.
 
 GPUI keeps control of submission and presentation throughout: nothing is read back,
 uploaded again, or synchronised by hand.
@@ -82,6 +86,11 @@ different:
   surface's output, if that surface hasn't drawn since.
 - If one does (see Feedback), each frame goes on from the last. Every frame you paint is
   drawn, even one with the same values, and only the very same one, presented again, isn't.
+
+On Direct3D 11, `needs_encode_on` checks the renderer's current device and the input surfaces
+before GPUI skips the context state swap. After device recovery even a static snapshot draws
+again. GPUI clears the isolated state between passes and restores the window's state afterward.
+On wgpu, GPUI drops cached bind groups for retired surface textures after preparing each scene.
 
 A frame that failed doesn't count, and nor does one GPUI dropped after the surface had drawn,
 which its wgpu and Metal renderers do when they can't record the rest of the window's frame:
@@ -106,10 +115,11 @@ the surface goes back to the frame before it, and draws the next whatever it is.
 - **Per surface and device**: the other targets, which are the last pass's (for the screen and
   `Image::surface`) and those of passes that keep what they draw; on wgpu, uniform buffers
   (one per stage, a block per draw at the device's offset alignment, written only when a block
-  changes) and the bind groups over them, which hold on to the last frame's images; and the
-  buffers replaced vertex data is written into: dynamic buffers written with discard on
-  Direct3D 11, per-surface buffers on wgpu, and on Metal a pool whose buffers are reused once
-  the command buffer that read them has completed.
+  changes, bound via dynamic offsets) and an LRU cache of bind groups over them (cleared on
+  zero-draw passes); and the capacity-sized buffers replaced vertex or instance streams are
+  written into: dynamic buffers written with discard on Direct3D 11, staged per-stream buffers
+  on wgpu, and on Metal a pool whose buffers are reused once the command buffer that read them
+  has completed.
 
 ## Feedback
 
@@ -128,8 +138,8 @@ moving, paint again: `window.request_animation_frame()` asks for the next frame.
 
 | | Uniforms | Texture *i* | Sampler *i* | Vertex stream *s* |
 |---|---|---|---|---|
-| Direct3D 11 | b0 (vertex), b1 (fragment) | t(2 + 2*i*), both stages | s(*i*), both stages | slot *s*, semantic `LOC` *n* |
-| Metal | buffer 0 in each stage (inline bytes, up to 4 KiB) | texture *i*, both stages | sampler *i*, both stages | buffer *s* + 1 |
+| Direct3D 11 | b0 (vertex), b1 (fragment) | t(*i*) | s(*i*) | slot *s*, semantic `LOC` *n* |
+| Metal | buffer 0 in each stage (inline bytes, up to 4 KiB) | texture *i* | sampler *i* | buffer *s* + 1 |
 | wgpu | bindings 0 and 1 | binding 2 + 2*i* | binding 3 + 2*i* | buffer *s* |
 
 ## Limits

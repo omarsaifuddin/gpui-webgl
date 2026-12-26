@@ -5,7 +5,7 @@
 
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 
 use super::{Canvas, Shared, Uploads};
 use crate::{Address, Blend, Filter, Format, Image, ImageData, Read, Snapshot, StageCode, Topology};
@@ -118,17 +118,13 @@ struct Target {
 }
 
 /// What a pass's draws bind, kept for as long as they bind the same.
+#[derive(Default)]
 struct Bound {
     /// Per stage: its uniform buffer, a block per draw, and the words in it.
     blocks: [Option<(wgpu::Buffer, Vec<u32>)>; 2],
-    /// Bind groups shared across draws with matching textures, newest first.
-    groups: Vec<(Vec<wgpu::TextureView>, wgpu::BindGroup)>,
-}
-
-impl Default for Bound {
-    fn default() -> Self {
-        Self { blocks: [None, None], groups: Vec::new() }
-    }
+    /// Bind groups shared across draws with matching textures, with last-used tick for LRU eviction.
+    groups: Vec<(Vec<wgpu::TextureView>, wgpu::BindGroup, u64)>,
+    tick: u64,
 }
 
 #[derive(Default)]
@@ -137,8 +133,8 @@ struct State {
     canvas: Canvas<Target>,
     /// Per pass.
     bound: Vec<Bound>,
-    /// Per pass: a buffer for its replaced first stream.
-    dynamic: HashMap<usize, wgpu::Buffer>,
+    /// Per (pass, stream slot): a buffer for replaced stream data.
+    dynamic: HashMap<(usize, usize), wgpu::Buffer>,
     /// Shared per-frame submission token from the last frame that drew.
     ran: Option<Arc<gpui_renderer_wgpu::FrameSubmitted>>,
     scratch: Vec<u32>,
@@ -152,10 +148,8 @@ impl State {
         if self.ran.as_ref().is_some_and(|ran| ran.is_dropped()) {
             self.canvas.undo();
             for b in &mut self.bound {
-                for slot in &mut b.blocks {
-                    if let Some((_, held)) = slot {
-                        held.clear();
-                    }
+                for (_, held) in b.blocks.iter_mut().flatten() {
+                    held.clear();
                 }
             }
             self.ran = None;
@@ -295,6 +289,11 @@ fn as_bytes<T: Copy>(data: &[T]) -> &[u8] {
 
 /// A target; wgpu starts textures clear, so a persistent pass's first frame starts from nothing.
 fn target(device: &wgpu::Device, size: [u32; 2], format: Format) -> Result<Target> {
+    let limit = device.limits().max_texture_dimension_2d;
+    ensure!(
+        size.iter().all(|&s| (1..=limit).contains(&s)),
+        "target size {size:?} exceeds device limit {limit}"
+    );
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("gpui-webgl target"),
         size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
@@ -339,8 +338,13 @@ impl gpui_renderer_wgpu::WgpuSurfacePass for Frame {
     }
 }
 
-fn upload(device: &wgpu::Device, queue: &wgpu::Queue, image: &Image) -> wgpu::TextureView {
+fn upload(device: &wgpu::Device, queue: &wgpu::Queue, image: &Image) -> Result<wgpu::TextureView> {
     let (w, h) = image.size();
+    let limit = device.limits().max_texture_dimension_2d;
+    ensure!(
+        (1..=limit).contains(&w) && (1..=limit).contains(&h),
+        "image {w}x{h} exceeds device limit {limit}"
+    );
     let (bytes, pitch) = image.bytes();
     let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -365,7 +369,7 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, image: &Image) -> wgpu::Te
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: None },
         size,
     );
-    texture.create_view(&Default::default())
+    Ok(texture.create_view(&Default::default()))
 }
 
 /// `image`'s view on `device`: its upload, or another surface's output.
@@ -379,7 +383,7 @@ fn image_view(device: &wgpu::Device, queue: &wgpu::Queue, images: &mut Uploads<w
                 s.canvas.output(&surface.effect).map(|t| t.view.clone())
             }))
         }
-        _ => images.get(image, |image| Ok(upload(device, queue, image))).map(Some),
+        _ => images.get(image, |image| upload(device, queue, image)).map(Some),
     }
 }
 
@@ -405,7 +409,7 @@ fn draw(
     state.bound.resize_with(effect.passes.len(), Default::default);
     let align = ctx.device.limits().min_uniform_buffer_offset_alignment as u64;
     for (i, (p, pipeline)) in effect.passes.iter().zip(&mut cache.pipelines).enumerate() {
-        let data = &snapshot.passes[i];
+        let data = &snapshot.packed.passes[i];
         let bound = &mut state.bound[i];
         if !data.drawn {
             *bound = Default::default();
@@ -437,7 +441,8 @@ fn draw(
             state.scratch.clear();
             state.scratch.resize(step * data.draws.len(), 0);
             for (words, d) in state.scratch.chunks_exact_mut(step).zip(&data.draws) {
-                words[..d.blocks[stage].len()].copy_from_slice(&d.blocks[stage]);
+                let block = snapshot.block(d, stage);
+                words[..block.len()].copy_from_slice(block);
             }
             let bytes = as_bytes(&state.scratch);
             let wanted = bytes.len() as u64;
@@ -467,14 +472,17 @@ fn draw(
         for (k, d) in data.draws.iter().enumerate() {
             pipeline.variant(ctx.device, p, d.blend);
             state.views_scratch.clear();
-            for (read, image) in p.reads.iter().zip(&d.images) {
+            for (read, image) in p.reads.iter().zip(snapshot.reads(d)) {
                 let view = match image {
                     Some(image) => images[*image].as_ref(),
                     None => state.canvas.read(effect, read).map(|t| &t.view),
                 };
                 state.views_scratch.push(view.or(cache.empty.as_ref()).context("no empty texture")?.clone());
             }
-            let group_idx = if let Some(idx) = bound.groups.iter().position(|(of, _)| of.as_slice() == state.views_scratch.as_slice()) {
+            bound.tick += 1;
+            let tick = bound.tick;
+            let group_idx = if let Some(idx) = bound.groups.iter().position(|(of, _, _)| of.as_slice() == state.views_scratch.as_slice()) {
+                bound.groups[idx].2 = tick;
                 idx
             } else {
                 let mut entries: Vec<wgpu::BindGroupEntry> = Vec::new();
@@ -496,7 +504,7 @@ fn draw(
                     entries: &entries,
                 });
                 let idx = bound.groups.len();
-                bound.groups.push((state.views_scratch.clone(), group));
+                bound.groups.push((state.views_scratch.clone(), group, tick));
                 idx
             };
             let mut offsets = [0u32; 2];
@@ -509,17 +517,19 @@ fn draw(
             }
             draw_bindings.push((group_idx, offsets));
         }
-        if let Some(vertices) = &data.vertices {
-            let bytes = as_bytes(&vertices.data);
-            let buffer = state.dynamic.entry(i).or_insert_with(|| {
-                ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("gpui-webgl vertices"),
-                    size: bytes.len() as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            });
-            write_staged(ctx, buffer, bytes);
+        for (slot, vertices) in data.streams.iter().enumerate() {
+            if let Some(vertices) = vertices {
+                let capacity = std::mem::size_of_val(p.pass.streams[slot].data.as_slice()) as u64;
+                let buffer = state.dynamic.entry((i, slot)).or_insert_with(|| {
+                    ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gpui-webgl vertices"),
+                        size: capacity,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                });
+                write_staged(ctx, buffer, as_bytes(&vertices.data));
+            }
         }
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(&p.name),
@@ -532,8 +542,8 @@ fn draw(
             ..Default::default()
         });
         for (slot, buffer) in pipeline.streams.iter().enumerate() {
-            let buffer = match (slot, state.dynamic.get(&i)) {
-                (0, Some(dynamic)) if data.vertices.is_some() => dynamic,
+            let buffer = match (data.streams.get(slot).and_then(Option::as_ref), state.dynamic.get(&(i, slot))) {
+                (Some(_), Some(dynamic)) => dynamic,
                 _ => buffer,
             };
             pass.set_vertex_buffer(slot as u32, buffer.slice(..));
@@ -552,11 +562,14 @@ fn draw(
             let instances = 0..data.instances as u32;
             match &pipeline.indices {
                 Some((_, count)) => pass.draw_indexed(0..*count, 0, instances),
-                None => pass.draw(0..p.vertices as u32, instances),
+                None => pass.draw(0..data.vertex_count as u32, instances),
             }
         }
         drop(pass);
-        if bound.groups.len() > max_groups {
+        if data.draws.is_empty() {
+            bound.groups.clear();
+        } else if bound.groups.len() > max_groups {
+            bound.groups.sort_by_key(|(_, _, tick)| *tick);
             bound.groups.drain(..bound.groups.len() - max_groups);
         }
     }
@@ -673,10 +686,21 @@ pub(super) mod tests {
     }
 
     fn new_device() -> (wgpu::Device, wgpu::Queue) {
-        static INSTANCE: LazyLock<wgpu::Instance> = LazyLock::new(|| wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()));
+        static INSTANCE: LazyLock<wgpu::Instance> = LazyLock::new(|| {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            if std::env::var("GPUI_WEBGL_REQUIRE_LAVAPIPE").as_deref() == Ok("1") {
+                descriptor.backends = wgpu::Backends::VULKAN;
+            }
+            wgpu::Instance::new(descriptor)
+        });
         on_the_device_thread(|| {
             gpui::block_on(async {
                 let adapter = INSTANCE.request_adapter(&wgpu::RequestAdapterOptions::default()).await.expect("an adapter");
+                if std::env::var("GPUI_WEBGL_REQUIRE_LAVAPIPE").as_deref() == Ok("1") {
+                    let info = adapter.get_info();
+                    assert_eq!(info.backend, wgpu::Backend::Vulkan, "{info:?}");
+                    assert_eq!(info.device_type, wgpu::DeviceType::Cpu, "{info:?}");
+                }
                 adapter.request_device(&wgpu::DeviceDescriptor::default()).await.expect("a device")
             })
         })
@@ -750,7 +774,7 @@ pub(super) mod tests {
         let mut encoder = device.create_command_encoder(&Default::default());
         // Nothing the surface lets go of for this frame may go before it's counted.
         let kept = frame.surface.state.lock().unwrap().get(NAME).and_then(|s| s.downcast_ref::<State>()).map(|state| {
-            let groups: Vec<_> = state.bound.iter().flat_map(|b| b.groups.iter().map(|(_, group)| group.clone())).collect();
+            let groups: Vec<_> = state.bound.iter().flat_map(|b| b.groups.iter().map(|(_, group, _)| group.clone())).collect();
             (groups, state.canvas.targets.clone())
         });
         let before = held(device);
@@ -847,6 +871,10 @@ void main() {
         }
     }
 
+    // GPUI shares one device across headless windows. Keep other windows off it while
+    // the resize test measures the device's live textures, views and bind groups.
+    static HEADLESS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     /// GPUI's own wgpu renderer, drawing into an image. It may hold the last of its instance, so
     /// it's kept.
     fn gpui_renderer() -> ManuallyDrop<gpui_renderer_wgpu::WgpuHeadlessRenderer> {
@@ -865,12 +893,40 @@ void main() {
 
     #[test]
     fn gpui_presents_plasma_and_trails_again() {
+        let _guard = HEADLESS.read().unwrap();
         let mut window = gpui_renderer();
         crate::backend::tests::a_window_presents_its_frames_again(|frame| render(&mut window, &scene(frame)).unwrap());
     }
 
     #[test]
+    fn gpui_releases_retired_surface_textures_during_resize() {
+        use crate::backend::tests::{plasma_canvas, plasma_frame};
+        let _guard = HEADLESS.write().unwrap();
+        let mut window = gpui_renderer();
+        let surface = plasma_canvas();
+        let mut paint = |width| {
+            let frame = plasma_frame(&surface, [width, 64], 1.);
+            render(&mut window, &scene(&frame)).unwrap();
+        };
+        paint(64);
+        let device = surface.state.lock().unwrap()[NAME].downcast_ref::<State>().unwrap().device.clone().unwrap();
+        let resources = || {
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let [_, textures, views, groups] = held(&device);
+            [textures, views, groups]
+        };
+        paint(65);
+        let baseline = resources();
+        for width in 66..86 {
+            paint(width);
+        }
+        paint(85);
+        assert_eq!(resources(), baseline);
+    }
+
+    #[test]
     fn frames_too_large_for_gpui_are_drawn_later() {
+        let _guard = HEADLESS.read().unwrap();
         use crate::backend::tests::{assert_plasma, plasma_canvas, plasma_frame, trails_canvas, trails_frame};
         let mut window = gpui_renderer();
         // More quads than its instance data has room for: it records the surface, then gives
@@ -916,6 +972,75 @@ void main() {
         let map = surface.state.lock().unwrap();
         let state = map[NAME].downcast_ref::<State>().unwrap();
         assert_eq!(state.bound[0].groups.len(), 1);
+    }
+
+    #[test]
+    fn bind_groups_evict_least_recently_used_and_clear_on_empty_draws() {
+        let copy = Effect::new()
+            .pass("copy", Pass::new(Program::fragment(COPY).unwrap()).input("u_src", Input::image("src")).filter(Filter::Nearest))
+            .build()
+            .unwrap();
+        let surface = copy.surface();
+        let (device, queue) = new_device();
+        let mut belt = wgpu::util::StagingBelt::new(device.clone(), 64 * 1024);
+        let tex_a = Arc::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255])));
+        let tex_b = Arc::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 255, 0, 255])));
+        let tex_c = Arc::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 255, 255])));
+        let two_draws = |second: &Arc<image::RgbaImage>| {
+            let draws = [
+                crate::Draw::new().viewport([0., 0., 1., 1.]).image("u_src", Image::rgba(tex_a.clone(), 1)),
+                crate::Draw::new().viewport([1., 0., 1., 1.]).image("u_src", Image::rgba(second.clone(), 1)),
+            ];
+            surface.snapshot([2, 1], copy.frame().image("src", Image::rgba(tex_a.clone(), 1)).draws("copy", draws).unwrap()).unwrap()
+        };
+
+        // Frame 1 binds [A, B]; Frame 2 hits A and misses C -> B (stale) is evicted, A stays cached.
+        made_by(&device, &queue, &mut belt, &two_draws(&tex_b));
+        made_by(&device, &queue, &mut belt, &two_draws(&tex_c));
+        // Frame 3 reuses [A, C]: both are already in `bound.groups`, so 0 new bind groups are created.
+        assert_eq!(made_by(&device, &queue, &mut belt, &two_draws(&tex_c))[3], 0, "actively used bind group A was evicted");
+
+        // A 0-draw clear-only frame drops held bind groups and their texture views.
+        let empty = surface.snapshot([2, 1], copy.frame().image("src", Image::rgba(tex_a.clone(), 1)).draws("copy", []).unwrap()).unwrap();
+        made_by(&device, &queue, &mut belt, &empty);
+        let map = surface.state.lock().unwrap();
+        let state = map[NAME].downcast_ref::<State>().unwrap();
+        assert!(state.bound[0].groups.is_empty(), "0-draw pass still held bind groups");
+    }
+
+    #[test]
+    fn oversized_image_fails_cleanly_without_panicking_or_advancing_state() {
+        let (device, queue) = device();
+        let sum = Pass::new(Program::fragment("precision mediump float;\nuniform vec4 u_colour;\nvoid main() { gl_FragColor = u_colour; }").unwrap())
+            .persistent()
+            .blend(Blend::Additive);
+        let show = Pass::new(Program::fragment("precision mediump float;\nuniform sampler2D u_sum;\nuniform sampler2D u_pic;\nvarying vec2 v_uv;\nvoid main() { gl_FragColor = texture2D(u_sum, v_uv) + texture2D(u_pic, v_uv); }").unwrap())
+            .input("u_sum", Input::pass("sum"))
+            .input("u_pic", Input::image("pic"));
+        let effect = Effect::new().pass("sum", sum).pass("show", show).build().unwrap();
+        let surface = effect.surface();
+        let encode = |width| {
+            let pic = Image::rgba(Arc::new(image::RgbaImage::new(width, 1)), 1);
+            let snap = surface.snapshot([2, 2], effect.frame().values(&[("u_colour", &[0.25; 4])]).image("pic", pic)).unwrap();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut belt = wgpu::util::StagingBelt::new(device.clone(), 1024);
+            let (submitted, guard) = gpui_renderer_wgpu::FrameSubmitted::new();
+            let mut ctx = gpui_renderer_wgpu::WgpuSurfaceContext { device: &device, queue: &queue, encoder: &mut encoder, staging_belt: &mut belt, submitted: &submitted };
+            let res = Frame(snap).encode(&mut ctx);
+            if res.is_ok() {
+                belt.finish();
+                guard.mark_submitted();
+                queue.submit([encoder.finish()]);
+                belt.recall();
+            }
+            res
+        };
+        assert!(encode(1).is_ok());
+        near(read(&device, &queue, &surface_output(&surface))[0], [64; 4]);
+        let too_wide = device.limits().max_texture_dimension_2d + 1;
+        assert!(encode(too_wide).is_err(), "oversized texture should return Err, not panic");
+        assert!(encode(1).is_ok());
+        near(read(&device, &queue, &surface_output(&surface))[0], [128; 4]);
     }
 
     #[track_caller]

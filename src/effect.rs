@@ -4,13 +4,14 @@
 //!
 //! An [`Effect`] is immutable and shares its compiled pipelines between canvases; each
 //! canvas is a [`Surface`] with its own targets. A frame is snapshotted on paint (uniforms
-//! packed, vertex data copied) so GPUI can replay it, and drawn by the backend of the window
+//! packed, vertex data moved in) so GPUI can replay it, and drawn by the backend of the window
 //! it's painted in: Metal, Direct3D 11 or wgpu.
 
 use std::{
     any::Any,
     borrow::Cow,
     collections::HashMap,
+    ops::Range,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -292,6 +293,10 @@ impl From<Arc<Program>> for Pass {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Slot(usize);
 
+/// An image input resolved once with [`Effect::image_slot`]. Use it with that effect only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageSlot(usize);
+
 /// A built pass: its uniforms by slot, its counts.
 #[derive(Debug)]
 pub(crate) struct BuiltPass {
@@ -314,7 +319,7 @@ pub(crate) struct BuiltPass {
 pub(crate) enum Read {
     Pass(usize),
     Previous(usize),
-    Image(String),
+    Image(ImageSlot),
 }
 
 /// Passes building an [`Effect`].
@@ -340,6 +345,7 @@ impl EffectBuilder {
 pub struct Effect {
     pub(crate) passes: Vec<BuiltPass>,
     slots: HashMap<String, Slot>,
+    image_names: Vec<String>,
     /// Backend pipelines, by backend.
     pub(crate) caches: Mutex<HashMap<&'static str, Box<dyn Any + Send>>>,
 }
@@ -365,6 +371,7 @@ impl Effect {
     fn build(passes: Vec<(String, Pass)>) -> Result<Arc<Self>> {
         ensure!(!passes.is_empty(), "an effect needs a pass");
         let mut slots: HashMap<String, Slot> = HashMap::new();
+        let mut image_names = Vec::new();
         let mut built = Vec::with_capacity(passes.len());
         let names: Vec<&str> = passes.iter().map(|(n, _)| n.as_str()).collect();
         for (i, name) in names.iter().enumerate() {
@@ -387,7 +394,15 @@ impl Effect {
                 "pass {name}: the streams give attributes of {widths:?} components, the vertex shader takes {wanted:?}"
             );
             let (vertices, capacity) = pass.counts().with_context(context)?;
+            match pass.size {
+                TargetSize::Scale(s) => ensure!(s.is_finite() && s > 0., "pass {name}: invalid target scale {s}"),
+                TargetSize::Fixed(w, h) => ensure!(
+                    (1..=16384).contains(&w) && (1..=16384).contains(&h),
+                    "pass {name}: invalid target size {w}x{h}"
+                ),
+            }
             if let Some(indices) = &pass.indices {
+                ensure!(!indices.is_empty(), "pass {name}: empty index buffer");
                 ensure!(
                     indices.iter().all(|&i| (i as usize) < vertices),
                     "pass {name}: an index past its {vertices} vertices"
@@ -418,7 +433,13 @@ impl Effect {
                         ensure!(passes[at].1.persistent, "pass {name} reads the previous frame of {p}, which isn't persistent");
                         Read::Previous(at)
                     }
-                    Input::Image(i) => Read::Image(i),
+                    Input::Image(name) => {
+                        let index = image_names.iter().position(|n| n == &name).unwrap_or_else(|| {
+                            image_names.push(name);
+                            image_names.len() - 1
+                        });
+                        Read::Image(ImageSlot(index))
+                    }
                 });
             }
             for (sampler, _) in &pass.inputs {
@@ -450,7 +471,7 @@ impl Effect {
                 }
             }
         }
-        Ok(Arc::new(Self { passes: built, slots, caches: Mutex::default() }))
+        Ok(Arc::new(Self { passes: built, slots, image_names, caches: Mutex::default() }))
     }
 
     /// The slot of uniform `name`, to set it without looking it up each frame.
@@ -458,9 +479,14 @@ impl Effect {
         self.slots.get(name).copied()
     }
 
+    /// Resolve an [`Input::image`] name once for [`FrameData::set_image`].
+    pub fn image_slot(&self, name: &str) -> Option<ImageSlot> {
+        self.image_names.iter().position(|n| n == name).map(ImageSlot)
+    }
+
     /// A new canvas of this effect, with targets of its own.
     pub fn surface(self: &Arc<Self>) -> Surface {
-        Surface { effect: self.clone(), state: Arc::default(), drawn: Arc::default() }
+        Surface { effect: self.clone(), state: Arc::default(), drawn: Arc::default(), last_error: Arc::default() }
     }
 
     /// Per-frame data for this effect.
@@ -469,10 +495,10 @@ impl Effect {
             effect: self.clone(),
             uniform_ranges: vec![None; self.slots.len()],
             uniform_arena: Vec::new(),
-            vertices: HashMap::new(),
-            instances: HashMap::new(),
-            images: HashMap::new(),
-            draws: HashMap::new(),
+            streams: Vec::new(),
+            instances: Vec::new(),
+            images: Vec::new(),
+            draws: Vec::new(),
         }
     }
 
@@ -556,11 +582,20 @@ impl Image {
 
     /// Whether the texels are what the image says they are, before they go to a GPU.
     fn check(&self) -> Result<()> {
-        if let ImageData::Float { width, height, channels, values } = &self.data {
-            ensure!(matches!(channels, 1 | 4), "float images have 1 or 4 channels");
-            ensure!(values.len() == (width * height * channels) as usize, "float image of the wrong length");
+        match &self.data {
+            ImageData::Rgba8 { pixels, .. } => {
+                ensure!(pixels.width() > 0 && pixels.height() > 0, "an empty image");
+            }
+            ImageData::Float { width, height, channels, values } => {
+                ensure!(*width > 0 && *height > 0, "an empty image");
+                ensure!(matches!(channels, 1 | 4), "float images have 1 or 4 channels");
+                let expected = (*width as usize)
+                    .checked_mul(*height as usize)
+                    .and_then(|n| n.checked_mul(*channels as usize));
+                ensure!(expected == Some(values.len()), "float image of the wrong length");
+            }
+            ImageData::Surface(_) => {}
         }
-        ensure!(!matches!(&self.data, ImageData::Rgba8 { pixels, .. } if pixels.width() == 0 || pixels.height() == 0), "an empty image");
         Ok(())
     }
 
@@ -628,8 +663,9 @@ impl Pin {
 #[derive(Clone, Debug)]
 pub struct Draw {
     pub(crate) viewport: Option<[f32; 4]>,
-    pub(crate) values: Vec<(String, Vec<f32>)>,
-    pub(crate) slots: Vec<(Slot, usize, usize)>,
+    pub(crate) values: Vec<(usize, String, Vec<f32>)>,
+    pub(crate) slots: Vec<(usize, Slot, usize, usize)>,
+    pub(crate) next_order: usize,
     pub(crate) arena: Vec<f32>,
     pub(crate) images: Vec<(String, Image)>,
     pub(crate) blend: Option<Blend>,
@@ -638,7 +674,16 @@ pub struct Draw {
 
 impl Default for Draw {
     fn default() -> Self {
-        Self { viewport: None, values: Vec::new(), slots: Vec::new(), arena: Vec::new(), images: Vec::new(), blend: None, constant: 1. }
+        Self {
+            viewport: None,
+            values: Vec::new(),
+            slots: Vec::new(),
+            next_order: 0,
+            arena: Vec::new(),
+            images: Vec::new(),
+            blend: None,
+            constant: 1.,
+        }
     }
 }
 
@@ -656,15 +701,21 @@ impl Draw {
 
     /// Uniforms by name for this draw, over the frame's.
     pub fn values(mut self, values: &[Value]) -> Self {
-        self.values.extend(values.iter().map(|(n, v)| (n.to_string(), v.to_vec())));
+        for (n, v) in values {
+            let order = self.next_order;
+            self.next_order += 1;
+            self.values.push((order, (*n).to_string(), v.to_vec()));
+        }
         self
     }
 
     /// Sets a uniform by slot for this draw, over the frame's, without allocating per uniform.
     pub fn set(mut self, slot: Slot, values: &[f32]) -> Self {
+        let order = self.next_order;
+        self.next_order += 1;
         let start = self.arena.len();
         self.arena.extend_from_slice(values);
-        self.slots.push((slot, start, values.len()));
+        self.slots.push((order, slot, start, values.len()));
         self
     }
 
@@ -713,10 +764,10 @@ pub struct FrameData {
     effect: Arc<Effect>,
     uniform_ranges: Vec<Option<(usize, usize)>>,
     uniform_arena: Vec<f32>,
-    vertices: HashMap<usize, Vertices>,
-    instances: HashMap<usize, usize>,
-    images: HashMap<String, Image>,
-    draws: HashMap<usize, Vec<Draw>>,
+    streams: Vec<Vec<Option<Vertices>>>,
+    instances: Vec<Option<usize>>,
+    images: Vec<Option<Image>>,
+    draws: Vec<Option<Vec<Draw>>>,
 }
 
 impl FrameData {
@@ -745,21 +796,53 @@ impl FrameData {
         Some(&self.uniform_arena[start..start + len])
     }
 
-    /// Replaces pass `pass`'s first stream's data this frame (same layout and length).
-    pub fn vertices(mut self, pass: &str, data: Vec<f32>) -> Result<Self> {
-        let i = self.effect.pass_index(pass)?;
-        let stream = &self.effect.passes[i].pass.streams[0];
-        ensure!(data.len() == stream.data.len(), "pass {pass}'s vertices changed length");
-        self.vertices.insert(i, Vertices { data, stamp: None });
-        Ok(self)
+    /// Replaces pass `pass`'s first stream's data this frame (up to its initial capacity, in
+    /// whole vertices/instances). When shorter than capacity, draws only the supplied count.
+    pub fn vertices(self, pass: &str, data: Vec<f32>) -> Result<Self> {
+        self.set_stream(pass, 0, data, None)
     }
 
     /// Like [`Self::vertices`], with a caller-supplied `stamp` for O(1) frame-change checks.
-    pub fn vertices_stamped(mut self, pass: &str, data: Vec<f32>, stamp: u64) -> Result<Self> {
+    pub fn vertices_stamped(self, pass: &str, data: Vec<f32>, stamp: u64) -> Result<Self> {
+        self.set_stream(pass, 0, data, Some(stamp))
+    }
+
+    /// Replaces pass `pass`'s stream `slot` (per-vertex or per-instance) this frame, up to its
+    /// initial capacity in whole elements.
+    pub fn stream_vertices(self, pass: &str, slot: usize, data: Vec<f32>) -> Result<Self> {
+        self.set_stream(pass, slot, data, None)
+    }
+
+    /// Like [`Self::stream_vertices`], with a caller-supplied `stamp` for O(1) frame-change checks.
+    pub fn stream_vertices_stamped(self, pass: &str, slot: usize, data: Vec<f32>, stamp: u64) -> Result<Self> {
+        self.set_stream(pass, slot, data, Some(stamp))
+    }
+
+    fn set_stream(mut self, pass: &str, slot: usize, data: Vec<f32>, stamp: Option<u64>) -> Result<Self> {
         let i = self.effect.pass_index(pass)?;
-        let stream = &self.effect.passes[i].pass.streams[0];
-        ensure!(data.len() == stream.data.len(), "pass {pass}'s vertices changed length");
-        self.vertices.insert(i, Vertices { data, stamp: Some(stamp) });
+        let stream = self.effect.passes[i]
+            .pass
+            .streams
+            .get(slot)
+            .with_context(|| format!("pass {pass} has no stream {slot}"))?;
+        let stride = stream.stride();
+        ensure!(
+            !data.is_empty() && data.len().is_multiple_of(stride),
+            "pass {pass}, stream {slot}: data isn't whole elements"
+        );
+        ensure!(
+            data.len() <= stream.data.len(),
+            "pass {pass}, stream {slot}: {} floats exceeds capacity {}",
+            data.len(),
+            stream.data.len()
+        );
+        if self.streams.is_empty() {
+            self.streams.resize_with(self.effect.passes.len(), Vec::new);
+        }
+        if self.streams[i].is_empty() {
+            self.streams[i].resize_with(self.effect.passes[i].pass.streams.len(), || None);
+        }
+        self.streams[i][slot] = Some(Vertices { data, stamp });
         Ok(self)
     }
 
@@ -771,13 +854,29 @@ impl FrameData {
             "pass {pass} has room for 1 to {} instances",
             self.effect.passes[i].capacity
         );
-        self.instances.insert(i, count);
+        if self.instances.is_empty() {
+            self.instances.resize(self.effect.passes.len(), None);
+        }
+        self.instances[i] = Some(count);
         Ok(self)
     }
 
     /// Supplies the image read by `Input::Image(name)`.
-    pub fn image(mut self, name: &str, image: Image) -> Self {
-        self.images.insert(name.into(), image);
+    pub fn image(self, name: &str, image: Image) -> Self {
+        match self.effect.image_slot(name) {
+            Some(slot) => self.set_image(slot, image),
+            None => self,
+        }
+    }
+
+    /// Supply an image by slot. The last assignment by name or slot wins.
+    pub fn set_image(mut self, slot: ImageSlot, image: Image) -> Self {
+        if self.images.is_empty() {
+            self.images.resize_with(self.effect.image_names.len(), || None);
+        }
+        if let Some(value) = self.images.get_mut(slot.0) {
+            *value = Some(image);
+        }
         self
     }
 
@@ -792,7 +891,10 @@ impl FrameData {
                 ensure!(samplers.contains(sampler), "pass {pass} doesn't sample {sampler}");
             }
         }
-        self.draws.insert(i, draws);
+        if self.draws.is_empty() {
+            self.draws.resize_with(self.effect.passes.len(), || None);
+        }
+        self.draws[i] = Some(draws);
         Ok(self)
     }
 }
@@ -805,6 +907,8 @@ pub struct Surface {
     pub(crate) state: Arc<Mutex<HashMap<&'static str, Box<dyn Any + Send>>>>,
     /// Which frame its output holds, of all that any surface drew; 0 before its first.
     pub(crate) drawn: Arc<AtomicU64>,
+    /// Deduplicates consecutive identical paint errors logged by [`crate::EffectCanvas`].
+    pub(crate) last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for Surface {
@@ -818,6 +922,39 @@ impl Surface {
         &self.effect
     }
 
+    /// A styled GPUI element painting this surface each frame, passing its snapped physical
+    /// pixel dimensions and logical layout bounds to `frame`.
+    pub fn canvas(
+        &self,
+        frame: impl FnOnce(&crate::CanvasContext<'_>, &mut gpui::Window, &mut gpui::App) -> FrameData + 'static,
+    ) -> crate::EffectCanvas {
+        crate::EffectCanvas::new(self.clone(), frame)
+    }
+
+    pub(crate) fn report_paint_result(&self, result: Result<()>) {
+        match result {
+            Ok(()) => {
+                if let Ok(mut last) = self.last_error.lock() {
+                    *last = None;
+                }
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                let should_log = match self.last_error.lock() {
+                    Ok(last) if last.as_deref() == Some(message.as_str()) => false,
+                    Ok(mut last) => {
+                        *last = Some(message.clone());
+                        true
+                    }
+                    Err(_) => true,
+                };
+                if should_log {
+                    eprintln!("gpui-webgl: {message}");
+                }
+            }
+        }
+    }
+
     /// Takes note that its output has changed, for the surfaces that read it.
     pub(crate) fn redrawn(&self) {
         static FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -825,12 +962,24 @@ impl Surface {
     }
 
     /// Snapshots a frame at `size` physical pixels.
-    pub fn snapshot(&self, size: [u32; 2], frame: FrameData) -> Result<Arc<Snapshot>> {
+    pub fn snapshot(&self, size: [u32; 2], mut frame: FrameData) -> Result<Arc<Snapshot>> {
         ensure!(Arc::ptr_eq(&frame.effect, &self.effect), "frame data from another effect");
         ensure!(size.iter().all(|s| (1..=16384).contains(s)), "invalid canvas size {size:?}");
         let mut passes = Vec::with_capacity(self.effect.passes.len());
         let mut images = Vec::new();
         let whole = [Draw::new()];
+        let draws_for = |i: usize| frame.draws.get(i).and_then(Option::as_ref).map_or(&whole[..], Vec::as_slice);
+        // Reserve once even when a pass has many draws. Only the ranges vary per draw.
+        let (mut words, mut inputs) = (0, 0);
+        for (i, p) in self.effect.passes.iter().enumerate() {
+            let n = draws_for(i).len();
+            for (code, _) in p.pass.program.stages() {
+                words += n * (code.block_size as usize / 4);
+            }
+            inputs += n * p.reads.len();
+        }
+        let mut uniforms = Vec::with_capacity(words);
+        let mut reads = Vec::with_capacity(inputs);
         // The passes this frame needs: those that keep what they draw, the last, and any that
         // one it needs reads. Only later passes read a pass, so they're gone through first.
         let mut drawn: Vec<bool> = self.effect.passes.iter().map(|p| p.keeps).collect();
@@ -838,34 +987,39 @@ impl Surface {
         for (i, p) in self.effect.passes.iter().enumerate().rev() {
             let program = &p.pass.program;
             let samplers = program.samplers();
-            let mut draws = Vec::new();
-            let others = images.len();
-            for d in frame.draws.get(&i).map_or(&whole[..], Vec::as_slice) {
-                let mut blocks = [Vec::new(), Vec::new()];
+            let requested = draws_for(i);
+            let mut draws = Vec::with_capacity(requested.len());
+            let before = (images.len(), uniforms.len(), reads.len());
+            for d in requested {
+                let mut blocks = [0..0, 0..0];
                 for (stage, (code, _)) in program.stages().iter().enumerate() {
-                    let mut block = vec![0u32; code.block_size as usize / 4];
+                    let start = uniforms.len();
+                    uniforms.resize(start + code.block_size as usize / 4, 0);
+                    blocks[stage] = start..uniforms.len();
                     for (slot, uniform) in &p.uniforms[stage] {
-                        let v = if let Some((_, start, len)) = d.slots.iter().rev().find(|(s, _, _)| *s == *slot) {
-                            &d.arena[*start..*start + *len]
-                        } else if let Some((_, v)) = d.values.iter().rev().find(|(n, _)| *n == uniform.name) {
-                            v.as_slice()
-                        } else {
-                            frame.uniform_slice(*slot).with_context(|| format!("missing uniform {}", uniform.name))?
+                        let by_slot = d.slots.iter().rev().find(|(_, s, _, _)| *s == *slot);
+                        let by_name = d.values.iter().rev().find(|(_, n, _)| *n == uniform.name);
+                        let v = match (by_slot, by_name) {
+                            (Some((os, _, start, len)), Some((on, _, v))) => {
+                                if os >= on { &d.arena[*start..*start + *len] } else { v.as_slice() }
+                            }
+                            (Some((_, _, start, len)), None) => &d.arena[*start..*start + *len],
+                            (None, Some((_, _, v))) => v.as_slice(),
+                            (None, None) => {
+                                frame.uniform_slice(*slot).with_context(|| format!("missing uniform {}", uniform.name))?
+                            }
                         };
-                        uniform.pack(v, &mut block)?;
+                        uniform.pack(v, &mut uniforms[start..])?;
                     }
-                    blocks[stage] = block;
                 }
-                let mut reads = Vec::with_capacity(samplers.len());
+                let start = reads.len();
                 for (sampler, read) in samplers.iter().zip(&p.reads) {
-                    let image = match (d.images.iter().find(|(s, _)| s == sampler), read) {
+                    let image = match (d.images.iter().rev().find(|(s, _)| s == sampler), read) {
                         (Some((_, image)), _) => Some(image),
-                        (None, Read::Image(name)) => Some(
-                            frame
-                                .images
-                                .get(name)
-                                .with_context(|| format!("pass {} reads image {name}, which the frame doesn't give", p.name))?,
-                        ),
+                        (None, Read::Image(slot)) => Some(frame.images.get(slot.0).and_then(Option::as_ref).with_context(|| {
+                            let name = &self.effect.image_names[slot.0];
+                            format!("pass {} reads image {name}, which the frame doesn't give", p.name)
+                        })?),
                         (None, Read::Pass(k)) => {
                             drawn[*k] |= drawn[i];
                             None
@@ -883,28 +1037,79 @@ impl Surface {
                     }
                     reads.push(image.map(|_| images.len() - 1));
                 }
-                draws.push(DrawFrame { viewport: d.viewport, blocks, images: reads, blend: d.blend.unwrap_or(p.pass.blend), constant: d.constant });
+                draws.push(DrawFrame {
+                    viewport: d.viewport,
+                    blocks,
+                    reads: start..reads.len(),
+                    blend: d.blend.unwrap_or(p.pass.blend),
+                    constant: d.constant,
+                });
             }
+            let replaced = frame.streams.get(i).filter(|s| !s.is_empty());
+            let (mut vertex_count, mut max_instances) = (usize::MAX, usize::MAX);
+            for (slot, s) in p.pass.streams.iter().enumerate() {
+                let len = replaced
+                    .and_then(|r| r[slot].as_ref())
+                    .map_or(s.data.len(), |v| v.data.len());
+                let n = len / s.stride();
+                if s.per_instance {
+                    max_instances = max_instances.min(n);
+                } else {
+                    vertex_count = vertex_count.min(n);
+                }
+            }
+            if max_instances == usize::MAX {
+                max_instances = 1;
+            }
+            if let Some(indices) = &p.pass.indices
+                && vertex_count < p.vertices
+            {
+                ensure!(
+                    indices.iter().all(|&idx| (idx as usize) < vertex_count),
+                    "pass {}: an index past its {vertex_count} vertices",
+                    p.name
+                );
+            }
+            let instances = match frame.instances.get(i).and_then(|c| *c) {
+                Some(wanted) => {
+                    ensure!(
+                        wanted <= max_instances,
+                        "pass {} draws {wanted} instances, but its stream holds {max_instances}",
+                        p.name
+                    );
+                    wanted
+                }
+                None => max_instances,
+            };
             let target = match p.pass.size {
                 TargetSize::Scale(s) => size.map(|v| ((v as f32 * s).round() as u32).max(1)),
-                TargetSize::Fixed(w, h) => [w.max(1), h.max(1)],
+                TargetSize::Fixed(w, h) => [w, h],
             };
+            ensure!(
+                target.iter().all(|s| (1..=16384).contains(s)),
+                "pass {}: invalid target size {target:?}",
+                p.name
+            );
             passes.push(if drawn[i] {
                 PassFrame {
                     size: target,
                     drawn: true,
                     draws,
-                    vertices: frame.vertices.get(&i).cloned(),
-                    instances: frame.instances.get(&i).copied().unwrap_or(p.capacity),
+                    streams: frame.streams.get_mut(i).map(std::mem::take).unwrap_or_default(),
+                    vertex_count,
+                    instances,
                 }
             } else {
                 // Checked like the others, then left out: a change here changes nothing.
-                images.truncate(others);
+                images.truncate(before.0);
+                uniforms.truncate(before.1);
+                reads.truncate(before.2);
                 PassFrame { size: target, ..Default::default() }
             });
         }
         passes.reverse();
-        Ok(Arc::new(Snapshot { surface: self.clone(), size, passes: Arc::new(passes), images }))
+        let packed = Arc::new(PackedFrame { passes, uniforms, reads });
+        Ok(Arc::new(Snapshot { surface: self.clone(), size, packed, images }))
     }
 
     /// Paints into logical `bounds` with uniforms by name, at the size GPUI snaps them to.
@@ -914,14 +1119,24 @@ impl Surface {
 
     /// Paints a frame into logical `bounds`, drawn by the window's own backend.
     pub fn paint_frame(&self, window: &mut gpui::Window, bounds: gpui::Bounds<gpui::Pixels>, frame: FrameData) -> Result<()> {
+        self.paint_frame_with(window, bounds, frame, Default::default(), Default::default())
+    }
+
+    /// Paints a frame into logical `bounds` with rounded `corner_radii` and `alpha_mode`.
+    pub fn paint_frame_with(
+        &self,
+        window: &mut gpui::Window,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        frame: FrameData,
+        corner_radii: gpui::Corners<gpui::Pixels>,
+        alpha_mode: gpui::AlphaMode,
+    ) -> Result<()> {
         let size = window.snapped_size(bounds);
         if size.width.0 <= 0 || size.height.0 <= 0 {
             return Ok(());
         }
         let snapshot = self.snapshot([size.width.0 as u32, size.height.0 as u32], frame)?;
-        let context = window.gpu_context().context("the window has no GPU device")?;
-        window.paint_gpu_surface(gpui::gpu_surface(bounds, snapshot.source(&context)?));
-        Ok(())
+        snapshot.paint_with(window, bounds, corner_radii, alpha_mode)
     }
 }
 
@@ -942,6 +1157,14 @@ impl PartialEq for Vertices {
     }
 }
 
+/// Shared with the last-frame cache. Image indices are kept here, never the images themselves.
+#[derive(Debug, PartialEq)]
+pub(crate) struct PackedFrame {
+    pub passes: Vec<PassFrame>,
+    uniforms: Vec<u32>,
+    reads: Vec<Option<usize>>,
+}
+
 /// A pass's data in one frame. Numbers only (floats that matter as their bits), so that equal
 /// ones draw the same.
 #[derive(Debug, Default, PartialEq)]
@@ -950,7 +1173,8 @@ pub(crate) struct PassFrame {
     /// Whether the frame needs this pass; if not, the rest is left empty.
     pub drawn: bool,
     pub draws: Vec<DrawFrame>,
-    pub vertices: Option<Vertices>,
+    pub streams: Vec<Option<Vertices>>,
+    pub vertex_count: usize,
     pub instances: usize,
 }
 
@@ -959,10 +1183,10 @@ pub(crate) struct PassFrame {
 pub(crate) struct DrawFrame {
     pub viewport: Option<[f32; 4]>,
     /// Packed uniform blocks: vertex, fragment.
-    pub blocks: [Vec<u32>; 2],
+    blocks: [Range<usize>; 2],
     /// Per sampler: which of the snapshot's images it reads, or `None` to read the pass it's
     /// bound to.
-    pub images: Vec<Option<usize>>,
+    reads: Range<usize>,
     pub blend: Blend,
     pub constant: f32,
 }
@@ -979,7 +1203,7 @@ pub struct Snapshot {
     pub(crate) surface: Surface,
     pub(crate) size: [u32; 2],
     /// Shared with what the surface remembers of its last frame.
-    pub(crate) passes: Arc<Vec<PassFrame>>,
+    pub(crate) packed: Arc<PackedFrame>,
     pub(crate) images: Vec<Image>,
 }
 
@@ -990,6 +1214,14 @@ impl std::fmt::Debug for Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn block(&self, draw: &DrawFrame, stage: usize) -> &[u32] {
+        &self.packed.uniforms[draw.blocks[stage].clone()]
+    }
+
+    pub(crate) fn reads(&self, draw: &DrawFrame) -> &[Option<usize>] {
+        &self.packed.reads[draw.reads.clone()]
+    }
+
     /// The surface source that draws this frame with `context`'s backend.
     pub fn source(self: &Arc<Self>, context: &gpui::GpuContext) -> Result<gpui::SurfaceSource> {
         crate::backend::source(self.clone(), context)
@@ -1001,8 +1233,22 @@ impl Snapshot {
 
     /// Paints this frame into logical `bounds` with the window's backend.
     pub fn paint(self: &Arc<Self>, window: &mut gpui::Window, bounds: gpui::Bounds<gpui::Pixels>) -> Result<()> {
+        self.paint_with(window, bounds, Default::default(), Default::default())
+    }
+
+    /// Paints this frame into logical `bounds` with rounded `corner_radii` and `alpha_mode`.
+    pub fn paint_with(
+        self: &Arc<Self>,
+        window: &mut gpui::Window,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        corner_radii: gpui::Corners<gpui::Pixels>,
+        alpha_mode: gpui::AlphaMode,
+    ) -> Result<()> {
         let context = window.gpu_context().context("the window has no GPU device")?;
-        window.paint_gpu_surface(gpui::gpu_surface(bounds, self.source(&context)?));
+        let surface = gpui::gpu_surface(bounds, self.source(&context)?)
+            .corner_radii(corner_radii)
+            .alpha_mode(alpha_mode);
+        window.paint_gpu_surface(surface);
         Ok(())
     }
 
@@ -1087,8 +1333,8 @@ void main() { gl_FragColor = u_colour; }";
         let surface = effect.surface();
         let frame = effect.frame().values(&[("u_colour", &[1., 0., 0., 1.])]).set(dir, &[0.01, 0.]);
         let snapshot = surface.snapshot([100, 50], frame).unwrap();
-        assert_eq!(snapshot.passes[1].size, [50, 25]);
-        assert_eq!(f32::from_bits(snapshot.passes[0].draws[0].blocks[1][0]), 1.);
+        assert_eq!(snapshot.packed.passes[1].size, [50, 25]);
+        assert_eq!(f32::from_bits(snapshot.block(&snapshot.packed.passes[0].draws[0], 1)[0]), 1.);
     }
 
     #[test]
@@ -1164,8 +1410,8 @@ void main() { gl_FragColor = u_colour; }";
             [Draw::new().set(colour, &[0.25, 0.5, 0.75, 1.])],
         ).unwrap();
         let snapshot = surface.snapshot([2, 2], frame).unwrap();
-        assert_eq!(f32::from_bits(snapshot.passes[0].draws[0].blocks[1][0]), 0.25);
-        assert_eq!(f32::from_bits(snapshot.passes[0].draws[0].blocks[1][2]), 0.75);
+        assert_eq!(f32::from_bits(snapshot.block(&snapshot.packed.passes[0].draws[0], 1)[0]), 0.25);
+        assert_eq!(f32::from_bits(snapshot.block(&snapshot.packed.passes[0].draws[0], 1)[2]), 0.75);
 
         let a = surface.snapshot(
             [2, 2],
@@ -1175,6 +1421,68 @@ void main() { gl_FragColor = u_colour; }";
             [2, 2],
             effect.frame().set(colour, &[1.; 4]).vertices_stamped("main", vec![0.; 8], 42).unwrap(),
         ).unwrap();
-        assert_eq!(a.passes[0].vertices, b.passes[0].vertices);
+        assert_eq!(a.packed.passes[0].streams, b.packed.passes[0].streams);
+    }
+
+    #[test]
+    fn stream_vertices_validates_slot_stride_capacity_and_indices() {
+        let vs = "attribute vec2 pos;\nattribute vec3 inst;\nvoid main() { gl_Position = vec4(pos + inst.xy, 0.0, 1.0); }";
+        let pass = Pass::new(Program::glsl(vs, SOLID).unwrap())
+            .geometry(vec![
+                Stream::quad(),
+                Stream { widths: vec![3], data: vec![0.; 9], per_instance: true },
+            ])
+            .indexed(vec![0, 1, 2, 3]);
+        let effect = Effect::new().pass("p", pass).build().unwrap();
+        let colour = &[1., 0., 0., 1.];
+
+        // Out-of-bounds stream index, partial element, or exceeding initial capacity.
+        assert!(effect.frame().stream_vertices("p", 2, vec![0.; 3]).is_err());
+        assert!(effect.frame().stream_vertices("p", 1, vec![0.; 4]).is_err());
+        assert!(effect.frame().stream_vertices("p", 1, vec![0.; 12]).is_err());
+
+        // Replacing per-instance stream 1 with 2 instances (6 floats <= capacity 9) updates instances to 2.
+        let surface = effect.surface();
+        let snap = surface
+            .snapshot([4, 4], effect.frame().values(&[("u_colour", colour)]).stream_vertices("p", 1, vec![0.; 6]).unwrap())
+            .unwrap();
+        assert_eq!(snap.packed.passes[0].instances, 2);
+
+        // Replacing vertex stream 0 with 3 vertices fails snapshot because index 3 is out of range.
+        let too_short_for_indices = effect
+            .frame()
+            .values(&[("u_colour", colour)])
+            .vertices("p", vec![0.; 6])
+            .unwrap();
+        assert!(surface.snapshot([4, 4], too_short_for_indices).is_err());
+    }
+
+    #[test]
+    fn validates_empty_indices_float_image_overflow_target_scales_and_draw_override_order() {
+        // Empty index buffers, bad scales, and oversized fixed targets fail at build time.
+        assert!(Effect::new().pass("a", Pass::new(Program::fragment(SOLID).unwrap()).indexed(vec![])).build().is_err());
+        assert!(Effect::new().pass("a", Pass::new(Program::fragment(SOLID).unwrap()).scale(0.)).build().is_err());
+        assert!(Effect::new().pass("a", Pass::new(Program::fragment(SOLID).unwrap()).scale(-1.)).build().is_err());
+        assert!(Effect::new().pass("a", Pass::new(Program::fragment(SOLID).unwrap()).scale(f32::NAN)).build().is_err());
+        assert!(Effect::new().pass("a", Pass::new(Program::fragment(SOLID).unwrap()).size(0, 4)).build().is_err());
+        assert!(Effect::new().pass("a", Pass::new(Program::fragment(SOLID).unwrap()).size(20000, 4)).build().is_err());
+
+        // Scaled targets exceeding 16384 fail at snapshot time.
+        let double = Effect::new().pass("a", Pass::new(Program::fragment(SOLID).unwrap()).scale(2.)).build().unwrap();
+        assert!(double.surface().snapshot([10000, 4], double.frame().values(&[("u_colour", &[1.; 4])])).is_err());
+
+        // Empty float images and u32-overflowing dimensions (65536 * 65536 == 0 mod 2^32) are rejected.
+        assert!(Image::float(0, 0, 1, Arc::new(vec![]), 1).is_err());
+        assert!(Image::float(65536, 65536, 1, Arc::new(vec![]), 1).is_err());
+
+        // On Draw, `.values()` after `.set()` wins, and `.set()` after `.values()` wins.
+        let effect = Effect::fragment(SOLID).unwrap();
+        let slot = effect.slot("u_colour").unwrap();
+        let surface = effect.surface();
+        let values_last = Draw::new().set(slot, &[1., 0., 0., 1.]).values(&[("u_colour", &[0., 1., 0., 1.])]);
+        let set_last = Draw::new().values(&[("u_colour", &[0., 1., 0., 1.])]).set(slot, &[0., 0., 1., 1.]);
+        let snap = surface.snapshot([2, 2], effect.frame().draws("main", [values_last, set_last]).unwrap()).unwrap();
+        assert_eq!(f32::from_bits(snap.block(&snap.packed.passes[0].draws[0], 1)[1]), 1.);
+        assert_eq!(f32::from_bits(snap.block(&snap.packed.passes[0].draws[1], 1)[2]), 1.);
     }
 }

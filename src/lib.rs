@@ -4,8 +4,20 @@
 //! - [`Program`]: a vertex and fragment stage, translated (GLSL) and reflected by naga.
 //! - [`Effect`]: named passes, their inputs (earlier passes, feedback, images), targets,
 //!   blending and geometry.
-//! - [`Surface`]: one canvas of an effect, painted with [`Surface::paint`] or
-//!   [`effect_canvas`].
+//! - [`Surface`] and [`EffectCanvas`]: one canvas of an effect, painted with
+//!   [`Surface::canvas`], [`effect_canvas`], or [`Surface::paint`].
+//!
+//! ```
+//! let effect = gpui_webgl::Effect::fragment("
+//! precision mediump float;
+//! uniform float u_time;
+//! varying vec2 v_uv;
+//! void main() { gl_FragColor = vec4(v_uv, u_time, 1.0); }
+//! ").unwrap();
+//! let time = effect.slot("u_time").unwrap();
+//! let surface = effect.surface();
+//! let snapshot = surface.snapshot([64, 64], effect.frame().set(time, &[0.5])).unwrap();
+//! ```
 //!
 //! The GLSL translation ([`translate_program`]): `#version 450`; precision qualifiers
 //! dropped; `attribute`s and `varying`s given locations (varyings matched between the stages
@@ -53,30 +65,59 @@ pub enum Stage {
 /// its varyings in declaration order; [`translate_program`] matches them to the vertex
 /// shader's by name instead.
 pub fn translate(src: &str, stage: Stage, flip_y: bool) -> Result<Translated> {
-    translate_with(src, stage, flip_y, None, 0)
+    translate_with(src, stage, flip_y, None, &[])
 }
 
 /// Translates a vertex and fragment shader together, giving each fragment varying the
-/// location of the vertex varying with its name (and checking their types agree).
+/// location of the vertex varying with its name (and checking their types agree). Samplers
+/// declared in both stages under the same name share one binding.
 pub fn translate_program(vertex: &str, fragment: &str, flip_y: bool) -> Result<(Translated, Translated)> {
-    let vs = translate_with(vertex, Stage::Vertex, flip_y, None, 0).context("vertex shader")?;
-    // The fragment shader's textures follow the vertex shader's, so each binding is unique.
-    let fs = translate_with(fragment, Stage::Fragment, false, Some(&vs.varyings), vs.samplers.len() as u32)
+    let vs = translate_with(vertex, Stage::Vertex, flip_y, None, &[]).context("vertex shader")?;
+    // Fragment-only textures follow the vertex shader's; shared names reuse the vertex binding.
+    let fs = translate_with(fragment, Stage::Fragment, false, Some(&vs.varyings), &vs.samplers)
         .context("fragment shader")?;
     Ok((vs, fs))
 }
 
 const PRECISION: [&str; 3] = ["lowp", "mediump", "highp"];
 
+fn is_valid_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(is_ident)
+}
+
+/// Joins tokens of a uniform's `name` or `name[size]` (allowing spaces around `[` and `]`),
+/// returning `None` for anything else (such as comma lists or initialisers).
+fn parse_uniform_name(tokens: &[&str]) -> Option<String> {
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens.len() > 1 && !tokens[0].contains('[') && !tokens[1].starts_with('[') {
+        return None;
+    }
+    let joined = tokens.concat();
+    if joined.contains([',', '=']) {
+        return None;
+    }
+    match joined.split_once('[') {
+        None => is_valid_ident(&joined).then_some(joined),
+        Some((ident, rest)) => {
+            let size = rest.strip_suffix(']')?;
+            (is_valid_ident(ident) && !size.is_empty() && !size.contains(['[', ']'])).then_some(joined)
+        }
+    }
+}
+
 fn translate_with(
     src: &str,
     stage: Stage,
     flip_y: bool,
     link: Option<&[(String, String)]>,
-    first_sampler: u32,
+    shared_samplers: &[Sampler],
 ) -> Result<Translated> {
     let mut uniforms = Vec::new();
-    let mut samplers = Vec::new();
+    let mut samplers: Vec<Sampler> = Vec::new();
+    let mut next_sampler = shared_samplers.len() as u32;
     let mut varyings = Vec::new();
     let mut body = Vec::new();
     let mut origin = Vec::new();
@@ -87,7 +128,11 @@ fn translate_with(
         let before = body.len();
         // Precision statements go, and whatever follows them on the line stays.
         let (mut line, mut code, mut stripped) = (line.to_string(), code.to_string(), false);
-        while code.trim_start().starts_with("precision") {
+        while code
+            .trim_start()
+            .strip_prefix("precision")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        {
             let Some(semi) = code.find(';') else { break };
             let skip = code[..=semi].chars().count();
             line = line.chars().skip(skip).collect();
@@ -132,8 +177,18 @@ fn translate_with(
                 }
                 varyings.push((ty.to_string(), name.to_string()));
             }
-            ["uniform", "sampler2D", name] => {
-                let binding = 2 + 2 * (first_sampler + samplers.len() as u32);
+            ["uniform", "sampler2D", name] if is_valid_ident(name) => {
+                if samplers.iter().any(|s| s.name == *name) {
+                    bail!("line {}: sampler {name} is declared twice", at + 1);
+                }
+                let binding = match shared_samplers.iter().find(|s| s.name == *name) {
+                    Some(existing) => existing.texture_binding,
+                    None => {
+                        let b = 2 + 2 * next_sampler;
+                        next_sampler += 1;
+                        b
+                    }
+                };
                 body.push(format!(
                     "layout(set = 0, binding = {binding}) uniform texture2D {name};"
                 ));
@@ -142,14 +197,17 @@ fn translate_with(
                     binding + 1
                 ));
                 samplers.push(Sampler {
-                    name: name.to_string(),
+                    name: (*name).to_string(),
                     texture_binding: binding,
                     sampler_binding: binding + 1,
                 });
             }
-            ["uniform", ty, name] => {
+            ["uniform", ty, rest @ ..] if *ty != "sampler2D" => {
+                let Some(name) = parse_uniform_name(rest) else {
+                    bail!("line {}: a uniform this can't translate: {line}", at + 1);
+                };
                 block_at.get_or_insert(body.len());
-                uniforms.push((ty.to_string(), name.to_string()));
+                uniforms.push(((*ty).to_string(), name));
             }
             [first, ..] if first.starts_with("uniform") => {
                 bail!("line {}: a uniform this can't translate: {line}", at + 1)
@@ -252,7 +310,7 @@ fn rewrite(glsl: &str, samplers: &[Sampler], flip: bool, stage: Stage) -> Result
         match word.as_str() {
             "texture2D" | "texture2DLod" if next.is_some_and(|j| code[j] == '(') => {
                 let mut j = next.unwrap() + 1;
-                while j < code.len() && code[j].is_whitespace() {
+                while j < code.len() && (code[j].is_whitespace() || in_comment[j]) {
                     j += 1;
                 }
                 let name_start = j;
@@ -260,12 +318,13 @@ fn rewrite(glsl: &str, samplers: &[Sampler], flip: bool, stage: Stage) -> Result
                     j += 1;
                 }
                 let name: String = code[name_start..j].iter().collect();
-                while j < code.len() && code[j].is_whitespace() {
+                while j < code.len() && (code[j].is_whitespace() || in_comment[j]) {
                     j += 1;
                 }
                 if j >= code.len() || code[j] != ',' || !samplers.iter().any(|s| s.name == name) {
                     bail!("a texture2D call this can't translate: texture2D({name} …");
                 }
+                let newlines = code[i..=j].iter().filter(|&&ch| ch == '\n').count();
                 let lod = word == "texture2DLod";
                 if lod || stage == Stage::Vertex {
                     out.push_str(&format!("textureLod(sampler2D({name}, {name}_sampler),"));
@@ -276,6 +335,9 @@ fn rewrite(glsl: &str, samplers: &[Sampler], flip: bool, stage: Stage) -> Result
                 } else {
                     out.push_str(&format!("texture(sampler2D({name}, {name}_sampler),"));
                     depth += 1;
+                }
+                for _ in 0..newlines {
+                    out.push('\n');
                 }
                 i = j + 1;
             }
@@ -446,6 +508,56 @@ void main() { gl_FragColor = vec4(v_other, 0.0, 1.0); }";
         let wrong_type = "varying vec3 v_uv;
 void main() { gl_FragColor = vec4(v_uv, 1.0); }";
         assert!(translate_program(VS, wrong_type, false).is_err());
+    }
+
+    #[test]
+    fn identifiers_starting_with_precision_are_preserved() {
+        let fs = "precision mediump float;
+void main() {
+    float precision_scale = 0.25;
+    precision_scale = 0.75;
+    gl_FragColor = vec4(precision_scale);
+}";
+        let t = translate(fs, Stage::Fragment, false).unwrap();
+        valid(&t, Stage::Fragment);
+        assert!(t.glsl.contains("precision_scale = 0.75;"), "{}", t.glsl);
+    }
+
+    #[test]
+    fn shared_samplers_between_stages_and_spaced_uniform_arrays() {
+        let vs = "attribute vec2 position;
+uniform sampler2D u_shared;
+uniform vec2 u_offsets [ 2 ];
+void main() {
+    float h = texture2D(u_shared, position).r;
+    gl_Position = vec4(position + u_offsets[0] + h, 0.0, 1.0);
+}";
+        let fs = "precision mediump float;
+uniform sampler2D u_shared;
+uniform sampler2D u_only_fs;
+void main() {
+    gl_FragColor = texture2D(u_shared, vec2(0.5)) + texture2D(u_only_fs, vec2(0.5));
+}";
+        let p = Program::glsl(vs, fs).unwrap();
+        assert_eq!(p.samplers(), ["u_shared", "u_only_fs"]);
+        assert_eq!(p.vertex.samplers, [(0, "u_shared".to_string())]);
+        assert_eq!(p.fragment.samplers, [(0, "u_shared".to_string()), (1, "u_only_fs".to_string())]);
+        assert_eq!(p.vertex.uniforms[0].count, Some(2));
+    }
+
+    #[test]
+    fn multiline_texture2d_keeps_error_line_numbers_aligned() {
+        let fs = "precision mediump float;
+uniform sampler2D u_tex;
+void main() {
+    vec4 c = texture2D(
+        u_tex,
+        vec2(0.5)
+    );
+    gl_FragColor = c + missing_variable;
+}";
+        let err = format!("{:#}", Program::fragment(fs).unwrap_err());
+        assert!(err.contains("line 8"), "wrong line reported: {err}");
     }
 }
 

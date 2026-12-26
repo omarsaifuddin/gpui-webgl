@@ -9,6 +9,7 @@
 //! GLSL (WebGL 1) is translated to that layout ([`crate::translate_program`]); WGSL is written
 //! to it directly, with a `@vertex` and a `@fragment` entry point.
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -20,8 +21,10 @@ use crate::{Stage, Translated, translate_program};
 pub enum UniformType {
     /// `float`, `vecN` (1-4 components).
     Float(u32),
-    /// `int`, `ivecN`.
+    /// `int`, `ivecN`, WGSL `i32` / `vecN<i32>`.
     Int(u32),
+    /// WGSL `u32` / `vecN<u32>`.
+    Uint(u32),
     /// `matCxR`: columns, rows; columns 16 bytes apart (8 with two rows, as WGSL has them).
     Matrix(u32, u32),
 }
@@ -30,7 +33,7 @@ impl UniformType {
     /// Floats an application passes for one element.
     pub fn components(self) -> u32 {
         match self {
-            UniformType::Float(n) | UniformType::Int(n) => n,
+            UniformType::Float(n) | UniformType::Int(n) | UniformType::Uint(n) => n,
             UniformType::Matrix(c, r) => c * r,
         }
     }
@@ -78,6 +81,11 @@ impl Uniform {
                         block[base + i] = (*v as i32) as u32;
                     }
                 }
+                UniformType::Uint(_) => {
+                    for (i, v) in chunk.iter().enumerate() {
+                        block[base + i] = *v as u32;
+                    }
+                }
                 UniformType::Matrix(columns, rows) => {
                     // naga aligns a column as a vector of its rows: two rows 8 bytes apart.
                     let column = if rows == 2 { 2 } else { 4 };
@@ -102,12 +110,13 @@ pub struct StageCode {
     pub uniforms: Vec<Uniform>,
     /// The uniform block's size in bytes (0 without one).
     pub block_size: u32,
-    /// The samplers this stage reads: (index i, name), texture i at binding 2 + 2i. Indices
-    /// are the program's: a fragment shader's follow its vertex shader's.
+    /// The samplers this stage reads, sorted by program-wide index. Both stages can
+    /// share an index. Texture i uses binding 2 + 2i.
     pub samplers: Vec<(u32, String)>,
     /// Set by [`Program::assume_loops_end`].
     pub(crate) loops_end: bool,
     /// Backend code made once per program: HLSL bytecode, Metal source.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) backend: OnceLock<Result<Arc<dyn std::any::Any + Send + Sync>, String>>,
 }
 
@@ -271,11 +280,25 @@ fn stage_code(module: naga::Module, info: naga::valid::ModuleInfo, entry: String
     let mut uniforms = Vec::new();
     let mut block_size = 0;
     let mut samplers: Vec<(u32, String)> = Vec::new();
+    let mut sampler_slots: Vec<u32> = Vec::new();
+    let mut seen_bindings: Vec<u32> = Vec::new();
     for (handle, var) in module.global_variables.iter() {
         let Some(binding) = &var.binding else { continue };
         if shared && used[handle].is_empty() {
             continue;
         }
+        ensure!(
+            binding.group == 0,
+            "resource {} is in group {}: everything must be in group 0",
+            var.name.as_deref().unwrap_or(""),
+            binding.group
+        );
+        ensure!(
+            !seen_bindings.contains(&binding.binding),
+            "two resources share binding {}",
+            binding.binding
+        );
+        seen_bindings.push(binding.binding);
         match (&var.space, binding.binding) {
             (naga::AddressSpace::Uniform, b) if b == block_binding => {
                 let naga::TypeInner::Struct { members, span } = &module.types[var.ty].inner else {
@@ -290,35 +313,65 @@ fn stage_code(module: naga::Module, info: naga::valid::ModuleInfo, entry: String
                 bail!("a uniform block at binding {b}: the vertex stage's is 0, the fragment stage's 1")
             }
             (naga::AddressSpace::Handle, b) if b >= 2 && b % 2 == 0 => {
-                if matches!(module.types[var.ty].inner, naga::TypeInner::Image { .. }) {
-                    samplers.push(((b - 2) / 2, var.name.clone().unwrap_or_default()));
+                match &module.types[var.ty].inner {
+                    naga::TypeInner::Image {
+                        dim: naga::ImageDimension::D2,
+                        arrayed: false,
+                        class: naga::ImageClass::Sampled { kind: naga::ScalarKind::Float, multi: false },
+                    } => {
+                        samplers.push(((b - 2) / 2, var.name.clone().unwrap_or_default()));
+                    }
+                    other => bail!("binding {b} must be a single-sampled 2D float texture, not {other:?}"),
                 }
             }
-            (naga::AddressSpace::Handle, b) if b >= 3 => {}
+            (naga::AddressSpace::Handle, b) if b >= 3 && b % 2 == 1 => {
+                match &module.types[var.ty].inner {
+                    naga::TypeInner::Sampler { comparison: false } => {
+                        sampler_slots.push((b - 3) / 2);
+                    }
+                    other => bail!("binding {b} must be a filtering sampler, not {other:?}"),
+                }
+            }
             (space, b) => bail!("a {space:?} resource at binding {b} this can't bind"),
         }
     }
+    for s in sampler_slots {
+        ensure!(
+            samplers.iter().any(|(idx, _)| *idx == s),
+            "sampler at binding {} has no matching texture at binding {}",
+            3 + 2 * s,
+            2 + 2 * s
+        );
+    }
     samplers.sort();
-    Ok(StageCode { module, info, entry, uniforms, block_size, samplers, loops_end: false, backend: OnceLock::new() })
+    Ok(StageCode {
+        module, info, entry, uniforms, block_size, samplers, loops_end: false,
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        backend: OnceLock::new(),
+    })
 }
 
 fn uniform(module: &naga::Module, member: &naga::StructMember) -> Result<Uniform> {
     let name = member.name.clone().unwrap_or_default();
     let element = |ty: &naga::TypeInner| -> Result<UniformType> {
         Ok(match ty {
-            naga::TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Float => UniformType::Float(1),
-            naga::TypeInner::Scalar(s) if matches!(s.kind, naga::ScalarKind::Sint | naga::ScalarKind::Uint) => {
-                UniformType::Int(1)
-            }
-            naga::TypeInner::Vector { size, scalar } if scalar.kind == naga::ScalarKind::Float => {
+            naga::TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Float && s.width == 4 => UniformType::Float(1),
+            naga::TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Sint && s.width == 4 => UniformType::Int(1),
+            naga::TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Uint && s.width == 4 => UniformType::Uint(1),
+            naga::TypeInner::Vector { size, scalar } if scalar.kind == naga::ScalarKind::Float && scalar.width == 4 => {
                 UniformType::Float(*size as u32)
             }
-            naga::TypeInner::Vector { size, scalar }
-                if matches!(scalar.kind, naga::ScalarKind::Sint | naga::ScalarKind::Uint) =>
-            {
+            naga::TypeInner::Vector { size, scalar } if scalar.kind == naga::ScalarKind::Sint && scalar.width == 4 => {
                 UniformType::Int(*size as u32)
             }
-            naga::TypeInner::Matrix { columns, rows, .. } => UniformType::Matrix(*columns as u32, *rows as u32),
+            naga::TypeInner::Vector { size, scalar } if scalar.kind == naga::ScalarKind::Uint && scalar.width == 4 => {
+                UniformType::Uint(*size as u32)
+            }
+            naga::TypeInner::Matrix { columns, rows, scalar }
+                if scalar.kind == naga::ScalarKind::Float && scalar.width == 4 =>
+            {
+                UniformType::Matrix(*columns as u32, *rows as u32)
+            }
             other => bail!("uniform {name} has a type this can't fill: {other:?}"),
         })
     };
@@ -510,5 +563,47 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
         assert_eq!(p.inputs, [VertexInput { location: 0, components: 2 }]);
         assert_eq!(p.samplers(), ["t_image"]);
         assert_eq!(p.fragment.uniforms[1].count, Some(2));
+    }
+
+    #[test]
+    fn wgsl_validates_groups_bindings_scalar_widths_and_uint_packing() {
+        let base_vs = "@vertex fn vs(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4(p, 0.0, 1.0); }\n";
+        // Non-zero bind group is rejected.
+        let wrong_group = format!(
+            "{base_vs}struct P {{ x: f32 }}\n@group(1) @binding(1) var<uniform> p: P;\n@fragment fn fs() -> @location(0) vec4<f32> {{ return vec4(p.x); }}"
+        );
+        assert!(Program::wgsl(&wrong_group).is_err());
+
+        // Texture at odd binding or non-2D-float texture is rejected.
+        let odd_texture = format!(
+            "{base_vs}@group(0) @binding(3) var t: texture_2d<f32>;\n@fragment fn fs() -> @location(0) vec4<f32> {{ return textureLoad(t, vec2(0), 0); }}"
+        );
+        assert!(Program::wgsl(&odd_texture).is_err());
+        let cube_texture = format!(
+            "{base_vs}@group(0) @binding(2) var t: texture_cube<f32>;\n@group(0) @binding(3) var s: sampler;\n@fragment fn fs() -> @location(0) vec4<f32> {{ return textureSample(t, s, vec3(1.0)); }}"
+        );
+        assert!(Program::wgsl(&cube_texture).is_err());
+
+        // Orphan sampler with no matching texture at 2 + 2i is rejected.
+        let mismatched_sampler = format!(
+            "{base_vs}@group(0) @binding(2) var t: texture_2d<f32>;\n@group(0) @binding(5) var s: sampler;\n@fragment fn fs() -> @location(0) vec4<f32> {{ return textureSample(t, s, vec2(0.5)); }}"
+        );
+        assert!(Program::wgsl(&mismatched_sampler).is_err());
+
+        // Non-32-bit uniform scalars (`f16`) are rejected instead of panicking during packing.
+        let f16_uniform = format!(
+            "enable f16;\n{base_vs}struct P {{ x: f16 }}\n@group(0) @binding(1) var<uniform> p: P;\n@fragment fn fs() -> @location(0) vec4<f32> {{ return vec4(f32(p.x)); }}"
+        );
+        assert!(Program::wgsl(&f16_uniform).is_err());
+
+        // WGSL `u32` uniforms above i32::MAX pack without saturating to i32::MAX.
+        let u32_prog = Program::wgsl(&format!(
+            "{base_vs}struct P {{ mask: u32 }}\n@group(0) @binding(1) var<uniform> p: P;\n@fragment fn fs() -> @location(0) vec4<f32> {{ return vec4(f32(p.mask)); }}"
+        ))
+        .unwrap();
+        assert_eq!(u32_prog.fragment.uniforms[0].ty, UniformType::Uint(1));
+        let mut block = [0u32; 1];
+        u32_prog.fragment.uniforms[0].pack(&[3_000_000_000.0], &mut block).unwrap();
+        assert_eq!(block[0], 3_000_000_000u32);
     }
 }
