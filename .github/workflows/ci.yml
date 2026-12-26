@@ -63,5 +63,23 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Check library, examples and tests
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Install Mesa Vulkan on Windows
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-mesa
+      - name: Select Mesa software Vulkan on Windows
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          icd=/ucrt64/share/vulkan/icd.d/lvp_icd.x86_64.json
+          test -f "$icd"
+          test -f /ucrt64/bin/vulkan-1.dll
+          test -f /ucrt64/bin/vulkan_lvp.dll
+          cygpath -w /ucrt64/bin >> "$GITHUB_PATH"
+          printf 'VK_DRIVER_FILES=%s\nGPUI_WEBGL_REQUIRE_LAVAPIPE=1\n' \
+            "$(cygpath -w "$icd")" >> "$GITHUB_ENV"
       - name: Run unit, renderer and documentation tests
         run: cargo test --locked

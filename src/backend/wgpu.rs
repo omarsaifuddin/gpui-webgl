@@ -674,15 +674,18 @@ pub(super) mod tests {
     /// What `make` returns, from the one thread that looks for adapters. NVIDIA's Windows driver
     /// can crash when two do at once, and lock up when one that has comes to an end: this one
     /// doesn't. Nor does the one each instance has, so instances are never dropped.
-    fn on_the_device_thread<T: Send + 'static>(make: impl FnOnce() -> T + Send + 'static) -> T {
+    fn on_the_device_thread<T: Send + 'static>(make: impl FnOnce() -> T + std::panic::UnwindSafe + Send + 'static) -> T {
         static JOBS: LazyLock<mpsc::Sender<Box<dyn FnOnce() + Send>>> = LazyLock::new(|| {
             let (send, jobs) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
             thread::spawn(move || jobs.into_iter().for_each(|job| job()));
             send
         });
         let (send, made) = mpsc::channel();
-        JOBS.send(Box::new(move || send.send(make()).unwrap())).unwrap();
-        made.recv().unwrap()
+        JOBS.send(Box::new(move || send.send(std::panic::catch_unwind(make)).unwrap())).unwrap();
+        match made.recv().unwrap() {
+            Ok(value) => value,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     fn new_device() -> (wgpu::Device, wgpu::Queue) {

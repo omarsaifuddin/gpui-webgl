@@ -420,6 +420,8 @@ unsafe fn target(device: &ID3D11Device, context: &ID3D11DeviceContext, size: [u3
 
 unsafe fn upload_image(device: &ID3D11Device, image: &crate::Image) -> Result<ID3D11ShaderResourceView> {
     let (w, h) = image.size();
+    let limit = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    ensure!(w <= limit && h <= limit, "image {w}x{h} exceeds the D3D11 texture dimension limit of {limit}");
     let (bytes, pitch) = image.bytes();
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
