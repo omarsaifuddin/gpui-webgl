@@ -812,9 +812,16 @@ void main() { gl_FragColor = u_colour; }";
 
         /// Paints `source` over the whole window and returns the frame.
         fn paint(&mut self, source: gpui::SurfaceSource) -> image::RgbaImage {
-            self.renderer
+            let bgra = self.renderer
                 .render_to_image(&crate::backend::tests::scene(source, self.side as u32), gpui::WindowBackgroundAppearance::Opaque)
-                .expect("a rendered frame")
+                .expect("a rendered frame");
+            let width = bgra.size().width.0 as u32;
+            let height = bgra.size().height.0 as u32;
+            let mut bytes = bgra.into_bytes();
+            for px in bytes.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            image::RgbaImage::from_raw(width, height, bytes).expect("valid RGBA dimensions")
         }
     }
 
@@ -866,6 +873,10 @@ void main() { gl_FragColor = u_colour; }";
         let (device, context) = window.renderer.device().unwrap();
         assert_ne!(device, window.device);
         assert!(pass.needs_encode_on(&device));
+        window
+            .renderer
+            .render_to_image(&gpui::Scene::default(), gpui::WindowBackgroundAppearance::Opaque)
+            .unwrap();
         // SAFETY: read the live context on the renderer's thread, on either side of replay.
         let rasterizer = || unsafe { context.RSGetState().unwrap() };
         let before = rasterizer();

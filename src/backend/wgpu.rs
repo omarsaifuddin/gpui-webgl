@@ -878,15 +878,22 @@ void main() {
     // the resize test measures the device's live textures, views and bind groups.
     static HEADLESS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-    /// GPUI's own wgpu renderer, drawing into an image. It may hold the last of its instance, so
-    /// it's kept.
+    /// GPUI's own wgpu renderer, drawing into an image. Must be called on the device thread.
+    /// It may hold the last of its instance, so it's kept.
     fn gpui_renderer() -> ManuallyDrop<gpui_renderer_wgpu::WgpuHeadlessRenderer> {
-        ManuallyDrop::new(on_the_device_thread(|| gpui_renderer_wgpu::WgpuHeadlessRenderer::new().expect("GPUI's wgpu renderer")))
+        ManuallyDrop::new(gpui_renderer_wgpu::WgpuHeadlessRenderer::new().expect("GPUI's wgpu renderer"))
     }
 
     fn render(window: &mut gpui_renderer_wgpu::WgpuHeadlessRenderer, scene: &gpui::Scene) -> Result<image::RgbaImage> {
         use gpui::{DevicePixels, PlatformHeadlessRenderer as _, size};
-        window.render_scene_to_image(scene, size(DevicePixels(64), DevicePixels(64)))
+        let bgra = window.render_scene_to_image(scene, size(DevicePixels(64), DevicePixels(64)))?;
+        let width = bgra.size().width.0 as u32;
+        let height = bgra.size().height.0 as u32;
+        let mut bytes = bgra.into_bytes();
+        for px in bytes.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        Ok(image::RgbaImage::from_raw(width, height, bytes).expect("valid RGBA dimensions"))
     }
 
     fn scene(frame: &Arc<Snapshot>) -> gpui::Scene {
@@ -897,69 +904,75 @@ void main() {
     #[test]
     fn gpui_presents_plasma_and_trails_again() {
         let _guard = HEADLESS.read().unwrap();
-        let mut window = gpui_renderer();
-        crate::backend::tests::a_window_presents_its_frames_again(|frame| render(&mut window, &scene(frame)).unwrap());
+        on_the_device_thread(|| {
+            let mut window = gpui_renderer();
+            crate::backend::tests::a_window_presents_its_frames_again(|frame| render(&mut window, &scene(frame)).unwrap());
+        });
     }
 
     #[test]
     fn gpui_releases_retired_surface_textures_during_resize() {
         use crate::backend::tests::{plasma_canvas, plasma_frame};
         let _guard = HEADLESS.write().unwrap();
-        let mut window = gpui_renderer();
-        let surface = plasma_canvas();
-        let mut paint = |width| {
-            let frame = plasma_frame(&surface, [width, 64], 1.);
-            render(&mut window, &scene(&frame)).unwrap();
-        };
-        paint(64);
-        let device = surface.state.lock().unwrap()[NAME].downcast_ref::<State>().unwrap().device.clone().unwrap();
-        let resources = || {
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            let [_, textures, views, groups] = held(&device);
-            [textures, views, groups]
-        };
-        paint(65);
-        let baseline = resources();
-        for width in 66..86 {
-            paint(width);
-        }
-        paint(85);
-        assert_eq!(resources(), baseline);
+        on_the_device_thread(|| {
+            let mut window = gpui_renderer();
+            let surface = plasma_canvas();
+            let mut paint = |width| {
+                let frame = plasma_frame(&surface, [width, 64], 1.);
+                render(&mut window, &scene(&frame)).unwrap();
+            };
+            paint(64);
+            let device = surface.state.lock().unwrap()[NAME].downcast_ref::<State>().unwrap().device.clone().unwrap();
+            let resources = || {
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let [_, textures, views, groups] = held(&device);
+                [textures, views, groups]
+            };
+            paint(65);
+            let baseline = resources();
+            for width in 66..86 {
+                paint(width);
+            }
+            paint(85);
+            assert_eq!(resources(), baseline);
+        });
     }
 
     #[test]
     fn frames_too_large_for_gpui_are_drawn_later() {
         let _guard = HEADLESS.read().unwrap();
-        use crate::backend::tests::{assert_plasma, plasma_canvas, plasma_frame, trails_canvas, trails_frame};
-        let mut window = gpui_renderer();
-        // More quads than its instance data has room for: it records the surface, then gives
-        // up on the frame.
-        let quads = vec![gpui::Quad::default(); (256 << 20) / size_of::<gpui::Quad>() + 1];
-        let mut quads = Some(quads);
-        let mut fail = |window: &mut _, frame: &Arc<Snapshot>| {
-            let mut scene = scene(frame);
-            scene.quads = quads.take().unwrap();
-            assert!(render(window, &scene).is_err(), "the scene has to be too large");
-            quads = Some(scene.quads);
-        };
-        let frame = plasma_frame(&plasma_canvas(), [64, 64], 1.);
-        fail(&mut window, &frame);
-        let shown: Vec<[u8; 4]> = render(&mut window, &scene(&frame)).unwrap().pixels().map(|p| p.0).collect();
-        assert_plasma(&shown, [64, 64], 1.);
+        on_the_device_thread(|| {
+            use crate::backend::tests::{assert_plasma, plasma_canvas, plasma_frame, trails_canvas, trails_frame};
+            let mut window = gpui_renderer();
+            // More quads than its instance data has room for: it records the surface, then gives
+            // up on the frame.
+            let quads = vec![gpui::Quad::default(); (256 << 20) / size_of::<gpui::Quad>() + 1];
+            let mut quads = Some(quads);
+            let mut fail = |window: &mut _, frame: &Arc<Snapshot>| {
+                let mut scene = scene(frame);
+                scene.quads = quads.take().unwrap();
+                assert!(render(window, &scene).is_err(), "the scene has to be too large");
+                quads = Some(scene.quads);
+            };
+            let frame = plasma_frame(&plasma_canvas(), [64, 64], 1.);
+            fail(&mut window, &frame);
+            let shown: Vec<[u8; 4]> = render(&mut window, &scene(&frame)).unwrap().pixels().map(|p| p.0).collect();
+            assert_plasma(&shown, [64, 64], 1.);
 
-        let [whole, broken] = [false, true].map(|breaks| {
-            let surface = trails_canvas();
-            let mut shown = image::RgbaImage::default();
-            for step in 0..4 {
-                let frame = trails_frame(&surface, [64, 64], step as f32 / 10.);
-                if breaks && step % 2 == 0 {
-                    fail(&mut window, &frame);
+            let [whole, broken] = [false, true].map(|breaks| {
+                let surface = trails_canvas();
+                let mut shown = image::RgbaImage::default();
+                for step in 0..4 {
+                    let frame = trails_frame(&surface, [64, 64], step as f32 / 10.);
+                    if breaks && step % 2 == 0 {
+                        fail(&mut window, &frame);
+                    }
+                    shown = render(&mut window, &scene(&frame)).unwrap();
                 }
-                shown = render(&mut window, &scene(&frame)).unwrap();
-            }
-            shown
+                shown
+            });
+            assert!(whole == broken, "a frame GPUI gave up on left its mark");
         });
-        assert!(whole == broken, "a frame GPUI gave up on left its mark");
     }
 
     #[test]

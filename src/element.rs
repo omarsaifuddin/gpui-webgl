@@ -165,7 +165,7 @@ void main() { gl_FragColor = u_colour; }";
         let effect = Effect::fragment(SOLID).unwrap();
         let surface = effect.surface();
         let observed = Arc::new(Mutex::new(None));
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.5);
 
         let recorded = observed.clone();
